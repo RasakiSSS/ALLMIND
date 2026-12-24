@@ -1,0 +1,25 @@
+import type { ApprovalBroker } from '../security/approvals.js';
+import type { UndoStack } from '../security/undo.js';
+import type { FileEditDiffRecord } from '../types.js';
+import { ToolRegistry } from 'flux-mind';
+import { WorkspacePolicy } from '../security/policy.js';
+import { registerFsTools } from './fs-tools.js';
+import { registerShellTool } from './shell-tool.js';
+
+export interface CodingToolOptions {
+  shellTimeoutMs?: number;
+  approvals?: ApprovalBroker;
+  undoStack?: UndoStack;
+  onFileDiff?: (record: FileEditDiffRecord) => void;
+  onWorkspaceMutated?: () => void;
+}
+
+export function createCodingTools(
+  policy: WorkspacePolicy,
+  options?: CodingToolOptions,
+): ToolRegistry {
+  const registry = new ToolRegistry();
+  registerFsTools(registry, policy, options);
+  registerShellTool(registry, policy, options);
+  return registry;
+}

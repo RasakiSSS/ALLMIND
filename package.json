@@ -1,0 +1,27 @@
+{
+  "name": "allmind",
+  "version": "0.2.0",
+  "description": "CLI coding agent powered by the flux-mind elastic fiber microkernel",
+  "license": "LicenseRef-MITNC-1.0",
+  "type": "module",
+  "bin": {
+    "allmind": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/cli.ts",
+    "test:unit": "tsx src/test-allmind.ts",
+    "test": "npm run build && npm run typecheck && npm run test:unit"
+  },
+  "dependencies": {
+    "flux-mind": "github:RasakiSSS/flux-mind#main"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,126 @@
+export interface SlashCommandSpec {
+  name: string;
+  usage: string;
+  description: string;
+}
+
+export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
+  {
+    name: '/help',
+    usage: '/help',
+    description: 'Show commands and shortcuts',
+  },
+  {
+    name: '/workspace',
+    usage: '/workspace',
+    description: 'Show Git and instruction files',
+  },
+  {
+    name: '/sessions',
+    usage: '/sessions',
+    description: 'List recent sessions',
+  },
+  {
+    name: '/resume',
+    usage: '/resume [id]',
+    description: 'Resume by ID, unique prefix or latest',
+  },
+  {
+    name: '/rename',
+    usage: '/rename <title>',
+    description: 'Rename this session',
+  },
+  {
+    name: '/provider',
+    usage: '/provider [name|set ...]',
+    description: 'List, select or configure providers',
+  },
+  {
+    name: '/model',
+    usage: '/model [name]',
+    description: 'Show or change model',
+  },
+  {
+    name: '/effort',
+    usage: '/effort [none|minimal|low|medium|high|xhigh]',
+    description: 'Set reasoning effort',
+  },
+  {
+    name: '/mode',
+    usage: '/mode [plan|auto-edit|ask|full-auto]',
+    description: 'Set permissions',
+  },
+  {
+    name: '/undo',
+    usage: '/undo',
+    description: 'Undo the last file change',
+  },
+  {
+    name: '/diff',
+    usage: '/diff',
+    description: 'Review recent file changes',
+  },
+  {
+    name: '/board',
+    usage: '/board',
+    description: 'Inspect the blackboard',
+  },
+  {
+    name: '/status',
+    usage: '/status',
+    description: 'Show engine and session status',
+  },
+  {
+    name: '/studio',
+    usage: '/studio [port]',
+    description: 'Start or show Flux Studio',
+  },
+  {
+    name: '/verbose',
+    usage: '/verbose',
+    description: 'Toggle detailed traces',
+  },
+  {
+    name: '/stop',
+    usage: '/stop',
+    description: 'Stop the current task',
+  },
+  {
+    name: '/new',
+    usage: '/new',
+    description: 'Start a new session',
+  },
+  {
+    name: '/exit',
+    usage: '/exit',
+    description: 'Close ALLMIND',
+  },
+];
+
+export function completeSlashCommand(input: string): SlashCommandSpec[] {
+  if (!input.startsWith('/') || /\s/.test(input)) return [];
+  return SLASH_COMMANDS.filter(command => command.name.startsWith(input.toLowerCase()));
+}
+
+export function formatFileMention(file: string): string {
+  return /[\s'(),;\]@]|[.:!?]$/.test(file) ? `@"${file}"` : '@' + file;
+}
+
+export function extractAtMentionToken(input: string, cursorPos = input.length) {
+  const left = input.slice(0, cursorPos);
+  const quoted = /(?:^|[\s(\[])@"([^"\n]*)$/.exec(left);
+  if (quoted) {
+    const query = quoted[1]!;
+    const closing = input.indexOf('"', cursorPos);
+    return { start: cursorPos - query.length - 2, end: closing < 0 ? cursorPos : closing + 1, query };
+  }
+  const match = /(?:^|[\s(\[])@([^\s<>"'(),;\]@]*)$/.exec(left);
+  if (!match) return null;
+  const query = match[1]!;
+  const suffix = /^[^\s<>"'(),;\]@]*/.exec(input.slice(cursorPos))![0];
+  return { start: cursorPos - query.length - 1, end: cursorPos + suffix.length, query };
+}
+
+export function applyCompletion(input: string, tokenStart: number, tokenEnd: number, replacement: string): string {
+  return input.slice(0, tokenStart) + replacement + input.slice(tokenEnd);
+}
