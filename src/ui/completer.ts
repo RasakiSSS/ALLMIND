@@ -26,6 +26,13 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: 'Resume by ID, unique prefix or latest',
   },
   {
+    name: '/config',
+    usage: '/config [reload|open|path]',
+    description: 'Open or hot-reload ~/.allmind/config.toml',
+  },
+  { name: '/stats', usage: '/stats [live]', description: 'Show or toggle live LLM telemetry card' },
+  { name: '/context', usage: '/context [tokens]', description: 'Show or set context compaction waterline' },
+  {
     name: '/rename',
     usage: '/rename <title>',
     description: 'Rename this session',
@@ -37,13 +44,23 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   },
   {
     name: '/model',
-    usage: '/model [name]',
-    description: 'Show or change model',
+    usage: '/model [name|list|refresh]',
+    description: 'Show, pick, or change model',
+  },
+  {
+    name: '/models',
+    usage: '/models [refresh]',
+    description: 'List or refresh available models',
   },
   {
     name: '/effort',
-    usage: '/effort [none|minimal|low|medium|high|xhigh]',
-    description: 'Set reasoning effort',
+    usage: '/effort [off|low|medium|high|xhigh|max|<custom>]',
+    description: 'Set reasoning effort (default: off)',
+  },
+  {
+    name: '/permission',
+    usage: '/permission [plan|auto-edit|ask|full-auto]',
+    description: 'Show or change permission mode',
   },
   {
     name: '/mode',

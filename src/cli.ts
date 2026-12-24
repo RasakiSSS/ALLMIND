@@ -106,7 +106,7 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
 }
 
 function help(): string {
-  return `ALLMIND v0.2.0 · powered by flux-mind v2.1.0
+  return `ALLMIND v0.3.0 · powered by flux-mind v2.1.0
 
   allmind [prompt] [options]        Interactive TUI or line REPL
   allmind exec <prompt|-> [options] Run once, or read stdin with -
@@ -119,7 +119,7 @@ Options
   --protocol <protocol>             openai-chat | openai-responses | anthropic | gemini
   --model <model>                   Override the model
   --base-url <url>                  Override the provider endpoint
-  --effort <level>                  none | minimal | low | medium | high | xhigh
+  --effort <level>                  off | low | medium | high | xhigh | max | <custom> (default: off)
   --mode <mode>                     plan | auto-edit | ask | full-auto
                                     read-only = plan, workspace-write = full-auto
   --cwd <dir>                       Set workspace root
@@ -174,7 +174,7 @@ async function lineRepl(session: AllmindSession, renderer: TerminalRenderer, stu
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.command === 'help' || args.command === 'version') {
-    console.log(args.command === 'help' ? help() : '0.2.0');
+    console.log(args.command === 'help' ? help() : '0.3.0');
     return;
   }
   loadDotEnv();
@@ -215,6 +215,7 @@ async function main(): Promise<void> {
       else if (!args.quiet) json({ type: 'trace', event });
     },
   });
+  session.configStore.ensureConfigFile();
 
   try {
     if (exec && !session.getActiveConfig().hasApiKey) {

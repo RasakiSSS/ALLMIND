@@ -6,6 +6,8 @@ import type { LLMInferInput, LLMProvider } from 'flux-mind';
 import { PassThrough } from 'node:stream';
 import { createLLMProvider, ToolRegistry } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
+import { parseConfigToml, serializeConfigToml } from './config/toml.js';
+import { fetchProviderModels } from './config/models.js';
 import { ApprovalBroker, extractCommandPrefix, isSafeReadOnlyShellCommand } from './security/approvals.js';
 import { SessionStore } from './session/store.js';
 import { createCodingTools } from './tools/index.js';
@@ -22,6 +24,11 @@ import { parseCliArgs } from './cli.js';
 import { WorkspacePolicy } from './security/policy.js';
 import { registerFsTools } from './tools/fs-tools.js';
 import { registerShellTool } from './tools/shell-tool.js';
+import { TelemetryTracker } from './telemetry/tracker.js';
+import { extractUsageFromPayload } from './telemetry/fetch-tap.js';
+import { formatTelemetryCard, formatTelemetryStrip } from './telemetry/format.js';
+import { formatLogoBanner, renderMarkdown } from './ui/markdown.js';
+import { buildEffortPicker, SelectPicker, StepWizard } from './ui/picker.js';
 
 let passed = 0;
 async function check(name: string, test: () => Promise<void> | void): Promise<void> {
@@ -300,8 +307,8 @@ try {
       assert.equal(buildUnifiedDiff('a', large, large + 'z\n').added, 1);
       const huge = { ...record, diffText: '+new\n'.repeat(100) };
       assert.match(formatDiffCard(huge, false), /truncated/);
-      assert.equal(formatToolDispatch('search_files', { pattern: 'abc', path: 'src' }, false), 'Search "abc" in src');
-      assert.equal(formatToolDispatch('run_shell', { command: 'pwd' }, false), 'Run pwd');
+      assert.equal(formatToolDispatch('search_files', { pattern: 'abc', path: 'src' }, false), '  ├─ Search "abc" in src');
+      assert.equal(formatToolDispatch('run_shell', { command: 'pwd' }, false), '  ├─ Run pwd');
       assert.match(formatToolDone('edit_file', false, 20, false), /✗ edit_file.*20ms/);
     } finally {
       session.dispose();
@@ -310,7 +317,7 @@ try {
 
   await check('Isolated profiles, protocol factories, primary and probe routing', async () => {
     const store = new ConfigStore({ homeDir: path.join(temp, 'profiles') });
-    assert.deepEqual(Object.keys(store.load().providers), ['openai', 'openai-chat', 'anthropic', 'gemini', 'deepseek']);
+    assert.deepEqual(Object.keys(store.load().providers), ['openai', 'deepseek']);
     store.upsertProvider({
       name: 'local',
       protocol: 'openai-chat',
@@ -356,6 +363,60 @@ try {
     }
   });
 
+  await check('TOML configuration round-trip, comments and migration file creation', async () => {
+    const raw = `# global comment
+version = 1
+default_provider = "my-proxy" # inline comment
+default_mode = "auto-edit"
+[providers."my-proxy"]
+protocol = "openai-chat"
+base_url = "https://example.test/v1#fragment"
+api_key = 'literal#key'
+default_model = "custom"
+models = [
+  "one", # an array comment
+  "two",
+]
+context_window_tokens = 272_000
+stream = true
+`;
+    const parsed = parseConfigToml(raw);
+    assert.equal(parsed.defaultProvider, 'my-proxy');
+    assert.equal(parsed.providers?.['my-proxy']?.baseUrl, 'https://example.test/v1#fragment');
+    assert.equal(parsed.providers?.['my-proxy']?.apiKey, 'literal#key');
+    assert.deepEqual(parsed.providers?.['my-proxy']?.models, ['one', 'two']);
+    assert.equal(parsed.providers?.['my-proxy']?.contextWindowTokens, 272_000);
+    const config = { version: 1 as const, defaultProvider: 'my-proxy', defaultMode: 'auto-edit' as const, providers: parsed.providers as NonNullable<typeof parsed.providers> };
+    const serialized = serializeConfigToml(config);
+    assert.deepEqual(parseConfigToml(serialized), config);
+    const store = new ConfigStore({ homeDir: path.join(temp, 'toml-home') });
+    const ensured = store.ensureConfigFile();
+    assert.equal(ensured.created, true);
+    assert.match(await fs.readFile(ensured.path, 'utf8'), /# ALLMIND global configuration/);
+    assert.deepEqual(Object.keys(store.load().providers), ['openai', 'deepseek']);
+    assert.equal(store.ensureConfigFile().created, false);
+  });
+
+  await check('Config hot reload and transient protocol defaults', async () => {
+    const homeDir = path.join(temp, 'reload-home');
+    const session = await createAllmindSession({ homeDir, workspaceRoot: root, provider: offline });
+    try {
+      const store = session.configStore;
+      const config = store.load();
+      config.providers.openai!.apiKey = 'sk-test-key';
+      config.providers.openai!.defaultModel = 'gpt-reloaded';
+      store.save(config);
+      const refreshed = session.reloadConfig();
+      assert.equal(refreshed.apiKey, 'sk-test-key');
+      assert.equal(refreshed.model, 'gpt-reloaded');
+      assert.equal(session.getActiveConfig().model, 'gpt-reloaded');
+      assert.equal(store.resolveActiveProvider({ protocol: 'anthropic' }).protocol, 'anthropic');
+      assert.equal(store.resolveActiveProvider({ protocol: 'gemini' }).protocol, 'gemini');
+    } finally {
+      session.dispose();
+    }
+  });
+
   await check('Instruction order, fuzzy matching and protected file expansion', async () => {
     await fs.writeFile(path.join(temp, 'AGENTS.md'), 'global rules');
     await fs.writeFile(path.join(root, 'AGENTS.md'), 'workspace rules');
@@ -391,7 +452,11 @@ try {
       const board = engine.exportBlackboard();
       assert.match(JSON.stringify(board), /referenced_file/);
       assert.deepEqual(store.loadSession(root, id)?.blackboard, JSON.parse(JSON.stringify(board)));
-      session.setProvider('gemini');
+      assert.equal(session.getTelemetry().questionCount, 1);
+      assert.ok(session.getTelemetry().generationCount > 0);
+      assert.ok(session.getTelemetry().cumOutputTokens > 0);
+      assert.equal(store.loadSession(root, id)?.telemetry?.questionCount, 1);
+      session.setProvider('deepseek');
       session.setModel('offline-model');
       session.setReasoningEffort('high');
       assert.equal(session.engine, engine);
@@ -407,6 +472,9 @@ try {
       assert.equal(restored.getActiveConfig().model, 'offline-model');
       assert.equal(restored.getActiveConfig().reasoningEffort, 'high');
       assert.deepEqual(JSON.parse(JSON.stringify(restored.engine.exportBlackboard())), saved?.blackboard);
+      assert.ok(restored.getTelemetry().questionCount >= 1);
+      assert.ok(restored.getTelemetry().generationCount > 0);
+      assert.ok(restored.getTelemetry().cumOutputTokens > 0);
       assert.equal((await restored.submit('continue')).kind, 'injected');
       await restored.engine.waitForQuiescence(5000);
       assert.equal(store.loadSession(root, id)?.turns.filter(turn => turn.kind === 'user').length, 2);
@@ -418,13 +486,13 @@ try {
       ...options,
       provider: offline,
       resumeSessionId: id,
-      providerName: 'anthropic',
+      providerName: 'openai',
       model: 'override',
       effort: 'low',
       mode: 'plan',
     });
     try {
-      assert.equal(resumed.getActiveConfig().providerName, 'anthropic');
+      assert.equal(resumed.getActiveConfig().providerName, 'openai');
       assert.equal(resumed.getActiveConfig().model, 'override');
       assert.equal(resumed.getActiveConfig().reasoningEffort, 'low');
       assert.equal(resumed.policy.getMode(), 'plan');
@@ -535,10 +603,10 @@ try {
   });
 
   await check('Slash and file token completion', () => {
-    assert.deepEqual(completeSlashCommand('/mo').map(spec => spec.name), ['/model', '/mode']);
+    assert.deepEqual(completeSlashCommand('/mo').map(spec => spec.name), ['/model', '/models', '/mode']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
-    assert.equal(completeSlashCommand('/').length, 18);
+    assert.equal(completeSlashCommand('/').length, 23);
     assert.equal(extractAtMentionToken('mail user@example.org'), null);
     assert.deepEqual(extractAtMentionToken('@'), { start: 0, end: 1, query: '' });
     const input = 'see @src/fi now';
@@ -634,7 +702,7 @@ try {
       controller.abort();
       await assert.rejects(pending, /abort/i);
       assert.match(transcript, /Approve run_shell/);
-      assert.match(transcript, /ALLMIND v0.2.0/);
+      assert.match(transcript, /ALLMIND v0.3.0/);
     } finally {
       tui.exit();
       await running;
@@ -643,6 +711,42 @@ try {
     assert.ok(transcript.includes('\x1b[?2004h'));
     assert.ok(transcript.includes('\x1b[?2004l'));
     assert.ok(session.engine.isDisposed());
+  });
+
+  await check('v0.3 telemetry and token formatters', () => {
+    assert.equal(extractUsageFromPayload({ usage: { prompt_tokens: 100, prompt_cache_hit_tokens: 40, completion_tokens: 20 } })?.cachedInputTokens, 40);
+    assert.equal(extractUsageFromPayload({ response: { usage: { input_tokens: 80, input_tokens_details: { cached_tokens: 70 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 4 } } } })?.reasoningTokens, 4);
+    const start = extractUsageFromPayload({ type: 'message_start', message: { usage: { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 2 } } });
+    assert.equal(extractUsageFromPayload({ type: 'message_delta', usage: { output_tokens: 8 } }, start ?? undefined)?.inputTokens, 102);
+    assert.equal(extractUsageFromPayload({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80, thoughtsTokenCount: 5, candidatesTokenCount: 15 } })?.outputTokens, 20);
+    const tracker = new TelemetryTracker({ contextWindowTokens: 512_000 });
+    tracker.startTurn();
+    const handle = tracker.beginCall({ model: 'test', estimatedInputTokens: 100 });
+    handle.onDelta('text', 'hello');
+    const metrics = handle.finish({ content: 'hello' }, { inputTokens: 100, cachedInputTokens: 99, outputTokens: 1, authoritative: true });
+    assert.ok(metrics.ttftMs !== null && metrics.streamTokPerSec >= 0 && metrics.e2eTokPerSec >= 0);
+    assert.match(formatTelemetryStrip(tracker.exportSnapshot()), /tok\/s/);
+    const card = formatTelemetryCard(tracker.exportSnapshot());
+    for (const label of ['\u672c\u8f6e\u6700\u65b0\u8c03\u7528', '\u751f\u6210\u901f\u5ea6', '\u54cd\u5e94\u8017\u65f6', '\u5f53\u524d\u4e0a\u4e0b\u6587', '\u672c\u6b65\u8f93\u51fa\u91cf', '\u5f53\u524d\u4f1a\u8bdd\u7d2f\u8ba1', '\u7d2f\u8ba1\u8f93\u5165\u91cf', '\u7d2f\u8ba1\u8f93\u51fa\u91cf']) assert.ok(card.includes(label));
+  });
+
+  await check('picker, wizard, and Markdown rendering', () => {
+    const picker = new SelectPicker('Mode', [{ value: 'a', label: 'A' }, { value: 'b', label: 'B', active: true }]);
+    assert.equal(picker.current()?.value, 'b');
+    picker.moveUp();
+    assert.equal(picker.current()?.value, 'a');
+    const wizard = new StepWizard('Test', [{ key: 'x', label: 'X' }]);
+    assert.equal(wizard.submit('ok')?.x, 'ok');
+    const cancelled = new StepWizard('Test', [{ key: 'x', label: 'X' }]);
+    cancelled.cancel();
+    assert.equal(cancelled.submit('x'), null);
+    const markdown = renderMarkdown('# Head\n**bold** `code`\n```ts\nlet x = 1;\n```', false);
+    assert.match(markdown, /Head/);
+    assert.match(markdown, /bold code/);
+    assert.match(markdown, /│ let x = 1;/);
+    assert.ok(!markdown.includes('\x1b['));
+    assert.match(formatLogoBanner(40, false), /ALLMIND/);
+    assert.equal(formatLogoBanner(68, false).split('\n').length, 2);
   });
 
   await check('CLI argument parsing', () => {
@@ -663,7 +767,9 @@ try {
     assert.equal(args.json, true);
     assert.throws(() => parseCliArgs(['--mode', 'bad']));
     assert.throws(() => parseCliArgs(['--protocol', 'bad']));
-    assert.throws(() => parseCliArgs(['--effort', 'bad']));
+    assert.throws(() => parseCliArgs(['--effort', 'bad effort']));
+    assert.equal(parseCliArgs(['--effort', 'max']).effort, 'max');
+    assert.equal(parseCliArgs(['--effort', 'ultra']).effort, 'ultra');
     assert.equal(parseCliArgs([]).command, 'repl');
     assert.equal(parseCliArgs(['exec', 'do']).prompt, 'do');
     assert.equal(parseCliArgs(['-p', 'do']).command, 'exec');
@@ -673,6 +779,175 @@ try {
     assert.equal(parseCliArgs(['--json']).json, true);
     assert.equal(parseCliArgs(['--help']).command, 'help');
     assert.equal(parseCliArgs(['--version']).command, 'version');
+    assert.equal(parseCliArgs(['--effort', 'off']).effort, 'off');
+  });
+
+  await check('Codex-style off-default reasoning_effort and empty-config auto model discovery', async () => {
+    const effortHome = path.join(temp, 'effort-models');
+    const store = new ConfigStore({ homeDir: effortHome });
+    assert.equal(store.resolveActiveProvider().reasoningEffort, undefined);
+    store.ensureConfigFile();
+    const toml = await fs.readFile(store.getConfigPath(), 'utf8');
+    assert.match(toml, /\[providers\.openai\]/);
+    assert.match(toml, /\[providers\.deepseek\]/);
+    await fs.writeFile(
+      store.getConfigPath(),
+      [
+        'default_provider = "openai"',
+        'default_model = "gpt-5.2"',
+        'default_reasoning_effort = "high"',
+        '',
+        '[providers.openai]',
+        'protocol = "openai-responses"',
+        'base_url = "https://api.example.invalid"',
+        'api_key = "sk-test"',
+        '',
+        '[providers.curated]',
+        'protocol = "openai-chat"',
+        'base_url = "https://curated.invalid/v1"',
+        'api_key = "sk-curated"',
+        'default_model = "curated-a"',
+        'models = ["curated-a", "curated-b"]',
+        'reasoning_effort = "off"',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const resolvedDefault = store.resolveActiveProvider();
+    assert.equal(resolvedDefault.model, 'gpt-5.2');
+    assert.equal(resolvedDefault.reasoningEffort, 'high');
+    assert.equal(store.resolveActiveProvider({ providerName: 'curated' }).reasoningEffort, undefined);
+
+    const prevFetch = globalThis.fetch;
+    const calledUrls: string[] = [];
+    const sentBodies: Record<string, unknown>[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      calledUrls.push(target);
+      if (init?.method === 'POST' && typeof init.body === 'string') {
+        sentBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] });
+      }
+      if (target === 'https://api.example.invalid/models') {
+        return new Response('not found', { status: 404 });
+      }
+      if (target === 'https://api.example.invalid/v1/models') {
+        return Response.json({
+          data: [
+            { id: 'text-embedding-3-large' },
+            { id: 'gpt-5-codex', context_length: 400_000 },
+            { id: 'gpt-5.2' },
+          ],
+        });
+      }
+      if (target.includes('anthropic.invalid/v1/models')) {
+        return Response.json({ data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' }] });
+      }
+      if (target.includes('gemini.invalid/v1beta/models?pageSize=100')) {
+        return Response.json({
+          models: [
+            { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] },
+            { name: 'models/gemini-2.5-pro', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'] },
+          ],
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const session = await createAllmindSession({ homeDir: effortHome, workspaceRoot: root });
+      try {
+        // Empty models in [providers.openai] triggers automatic remote fetch (with /v1/models 404 retry)
+        const remote = await session.getModelOptions();
+        assert.equal(remote.source, 'remote');
+        assert.ok(remote.models.some(m => m.id === 'gpt-5-codex'));
+        assert.ok(!remote.models.some(m => m.id === 'text-embedding-3-large'));
+        session.setModel('gpt-5-codex');
+        assert.equal(session.getActiveConfig().contextWindowTokens, 400_000);
+
+        // /effort off omits reasoning from outgoing request body
+        session.setReasoningEffort('off');
+        assert.equal(session.getActiveConfig().reasoningEffort, undefined);
+        const router = new MutableLLMProvider(session.getActiveConfig(), 'sys');
+        await router.inferStep({
+          packet: { parentId: null } as LLMInferInput['packet'],
+          step: 1,
+          maxSteps: 1,
+          messages: [{ role: 'user', content: 'hi' }],
+          tools: [],
+        });
+        assert.equal('reasoning' in (sentBodies.at(-1) ?? {}), false);
+
+        // Curated provider with explicit models skips remote fetch unless forceRemote is true
+        const beforeCurated = calledUrls.length;
+        session.setProvider('curated');
+        const curated = await session.getModelOptions();
+        assert.equal(curated.source, 'config');
+        assert.deepEqual(curated.models.map(m => m.id), ['curated-a', 'curated-b']);
+        assert.equal(calledUrls.length, beforeCurated);
+      } finally {
+        session.dispose();
+      }
+
+      const anthropicModels = await fetchProviderModels({ protocol: 'anthropic', baseUrl: 'https://anthropic.invalid', apiKey: 'sk-ant' });
+      assert.deepEqual(anthropicModels.map(m => m.id), ['claude-sonnet-4-5']);
+
+      const geminiModels = await fetchProviderModels({ protocol: 'gemini', baseUrl: 'https://gemini.invalid/v1beta', apiKey: 'AIza' });
+      assert.equal(geminiModels.length, 1);
+      assert.equal(geminiModels[0]?.id, 'gemini-2.5-pro');
+      assert.equal(geminiModels[0]?.contextWindowTokens, 1_048_576);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // Searchable SelectPicker type-to-filter + live setOptions hydration
+    const searchable = new SelectPicker('Model', [{ value: 'gpt-5', label: 'gpt-5' }, { value: '__custom__', label: '+ custom' }], undefined, true);
+    searchable.setOptions([{ value: 'gpt-5-codex', label: 'gpt-5-codex' }, { value: 'deepseek-chat', label: 'deepseek-chat' }, { value: '__custom__', label: '+ custom' }], 'Model (2)');
+    searchable.typeChar('deep');
+    assert.equal(searchable.current()?.value, 'deepseek-chat');
+    searchable.backspace();
+    assert.equal(searchable.getQuery(), 'dee');
+    searchable.clearQuery();
+    assert.equal(searchable.filteredOptions().length, 3);
+
+    // Misplaced sk-... written into api_key_env falls back cleanly to apiKey
+    store.upsertProvider({ name: 'misplaced', protocol: 'openai-chat', baseUrl: 'https://m.invalid/v1', defaultModel: 'm', apiKeyEnv: 'sk-misplaced-key' });
+    assert.equal(store.resolveActiveProvider({ providerName: 'misplaced' }).apiKey, 'sk-misplaced-key');
+    assert.equal(store.resolveActiveProvider({ providerName: 'misplaced' }).hasApiKey, true);
+  });
+
+  await check('/permission, custom/max /effort picker, and persistent provider memory across sessions', async () => {
+    const persistHome = path.join(temp, 'persist-selection');
+    const effortPicker = buildEffortPicker();
+    assert.deepEqual(
+      effortPicker.options.map(o => o.value),
+      ['off', 'low', 'medium', 'high', 'xhigh', 'max', '__custom_effort__'],
+    );
+    const customPicker = buildEffortPicker('ultra');
+    assert.equal(customPicker.current()?.value, 'ultra');
+
+    const s1 = await createAllmindSession({ homeDir: persistHome, workspaceRoot: root, provider: offline });
+    try {
+      const out = new PassThrough();
+      const ctx = { session: s1, renderer: new TerminalRenderer(out, out, false, false, false), studio: new Studio(), exit() {} };
+      await handleSlashCommand('/permission ask', ctx);
+      assert.equal(s1.policy.getMode(), 'ask');
+      s1.setProvider('deepseek');
+      s1.setModel('deepseek-reasoner');
+      s1.setReasoningEffort('max');
+    } finally {
+      s1.dispose();
+    }
+
+    // Brand-new session (no resume!) remembers last selected provider, model, effort, and permission mode
+    const s2 = await createAllmindSession({ homeDir: persistHome, workspaceRoot: root, provider: offline });
+    try {
+      assert.equal(s2.getActiveConfig().providerName, 'deepseek');
+      assert.equal(s2.getActiveConfig().model, 'deepseek-reasoner');
+      assert.equal(s2.getActiveConfig().reasoningEffort, 'max');
+      assert.equal(s2.policy.getMode(), 'ask');
+    } finally {
+      s2.dispose();
+    }
   });
   console.log(`\n${passed} tests passed.`);
 } finally {

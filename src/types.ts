@@ -29,6 +29,20 @@ export function normalizePermissionMode(raw?: string): PermissionMode {
   }
 }
 
+export type EffortLevel = ReasoningEffort | 'max' | (string & {});
+
+export function parseEffortSetting(raw?: string): EffortLevel | 'off' | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const clean = raw.trim();
+  if (/[\s\x00-\x1f\x7f]/.test(clean)) {
+    throw new Error(`Invalid reasoning effort "${raw}". Expected a single token such as off, low, medium, high, xhigh, or max.`);
+  }
+  const lower = clean.toLowerCase();
+  if (lower === 'off' || lower === 'none') return 'off';
+  if (['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(lower)) return lower as EffortLevel;
+  return clean as EffortLevel;
+}
+
 export interface ProviderProfile {
   name: string;
   protocol: LLMProtocol;
@@ -37,16 +51,83 @@ export interface ProviderProfile {
   apiKey?: string;
   defaultModel: string;
   models?: string[];
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: EffortLevel | 'off';
   stream?: boolean;
   timeoutMs?: number;
   maxTokens?: number;
+  contextWindowTokens?: number;
+}
+
+export function defaultContextWindowForModel(model: string): number {
+  const value = model.toLowerCase();
+  if (value.startsWith('gemini-')) return 512_000;
+  if (value.startsWith('claude-')) return 200_000;
+  if (/^(gpt-5|gpt-4\.1|o3|o4)/.test(value)) return 272_000;
+  if (value.startsWith('deepseek-')) return 128_000;
+  return 200_000;
+}
+
+export interface ProviderUsageSample {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  authoritative: boolean;
+}
+
+export interface GenerationMetrics {
+  genNumber: number;
+  thoughtId?: string;
+  step?: number;
+  maxSteps?: number;
+  model: string;
+  streaming: boolean;
+  startedAt: number;
+  ttftMs: number | null;
+  streamMs: number;
+  totalMs: number;
+  streamTokPerSec: number;
+  e2eTokPerSec: number;
+  contextTokens: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  cacheHitRate: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  contentToolTokens: number;
+  authoritative: boolean;
+}
+
+export interface TurnMetricsSummary {
+  turnNumber: number;
+  steps: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  contentToolTokens: number;
+  totalMs: number;
+}
+
+export interface SessionTelemetrySnapshot {
+  questionCount: number;
+  generationCount: number;
+  contextWindowTokens: number;
+  latestContextTokens: number;
+  cumUncachedInputTokens: number;
+  cumCachedInputTokens: number;
+  cumOutputTokens: number;
+  cumReasoningTokens: number;
+  cumContentToolTokens: number;
+  activeCall: GenerationMetrics | null;
+  lastCall: GenerationMetrics | null;
+  currentTurn: TurnMetricsSummary | null;
 }
 
 export interface AllmindConfig {
   version: 1;
   defaultProvider: string;
   defaultMode: PermissionMode;
+  defaultModel?: string;
+  defaultReasoningEffort?: EffortLevel | 'off';
   probeModel?: string;
   providers: Record<string, ProviderProfile>;
 }
@@ -59,11 +140,12 @@ export interface ResolvedProviderConfig {
   apiKeyEnv?: string;
   model: string;
   probeModel?: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: EffortLevel;
   stream: boolean;
   timeoutMs?: number;
   maxTokens?: number;
   hasApiKey: boolean;
+  contextWindowTokens?: number;
 }
 
 export type ApprovalKind = 'shell' | 'file_write' | 'file_edit';
@@ -130,10 +212,11 @@ export interface SessionRecord {
   provider: string;
   protocol: LLMProtocol;
   model: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: EffortLevel;
   mode: PermissionMode;
   turns: SessionTurnRecord[];
   blackboard: BlackboardSerializedState;
+  telemetry?: SessionTelemetrySnapshot;
 }
 
 export interface SessionSummary {
@@ -153,7 +236,7 @@ interface LaunchOptions {
   resumeSessionId?: string | true;
   providerName?: string;
   protocol?: LLMProtocol;
-  effort?: ReasoningEffort;
+  effort?: EffortLevel | 'off';
   homeDir?: string;
 }
 
@@ -167,7 +250,7 @@ export interface WorkspacePolicyOptions {
 export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOptions {
   detectGitRoot?: boolean;
   probeModel?: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: EffortLevel | 'off';
   stream?: boolean;
   maxTokens?: number;
   approvalHandler?: ApprovalHandler;
@@ -188,6 +271,8 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
   traceFilePath?: string | null;
   onSurface?: (output: SurfaceOutput) => void;
   onTrace?: (event: TraceEvent) => void;
+  contextWindowTokens?: number;
+  onTelemetry?: (snapshot: SessionTelemetrySnapshot) => void;
 }
 
 export interface CliParsedArgs extends LaunchOptions {

@@ -1,10 +1,13 @@
 import { createFluxServer } from 'flux-mind';
-import type { FluxServerHandle, LLMProtocol, ReasoningEffort } from 'flux-mind';
+import type { FluxServerHandle, LLMProtocol } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
-import { normalizePermissionMode } from '../types.js';
+import { normalizePermissionMode, parseEffortSetting, type EffortLevel } from '../types.js';
+import { formatCompactTokens } from '../telemetry/format.js';
 import { SLASH_COMMANDS } from './completer.js';
 import { formatDiffCard, paint, plain } from './diff-view.js';
 import type { TerminalRenderer } from './terminal.js';
+import { formatTelemetryCard } from '../telemetry/format.js';
+import { spawn } from 'node:child_process';
 
 export const providerUsage = '/provider set <name> <protocol> <model> <baseUrl> [apiKeyEnv]';
 
@@ -15,10 +18,9 @@ export function parseProtocol(value: string): LLMProtocol {
   return protocol;
 }
 
-export function parseEffort(value: string): ReasoningEffort {
-  const valid: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-  const effort = valid.find(item => item === value);
-  if (!effort) throw new Error('Expected effort ' + valid.join(' | '));
+export function parseEffort(value: string): EffortLevel | 'off' {
+  const effort = parseEffortSetting(value);
+  if (!effort) throw new Error('Expected effort off | low | medium | high | xhigh | max | <custom>');
   return effort;
 }
 
@@ -65,13 +67,17 @@ export interface CommandContext {
   renderer: TerminalRenderer;
   studio: Studio;
   exit: () => void;
+  openPicker?: (kind: 'mode' | 'effort' | 'provider' | 'model' | 'resume') => void;
+  toggleTelemetryDrawer?: () => boolean;
 }
 
 export function warnMissingKey({ session, renderer }: CommandContext): boolean {
   const config = session.getActiveConfig();
   if (config.hasApiKey) return false;
-  const key = config.apiKeyEnv ?? 'LLM_API_KEY';
-  const message = `⚠ Missing API key for ${config.providerName}. Set ${key} in the environment or .env and restart, or use /provider to switch.`;
+  const key = config.apiKeyEnv && /^[A-Z_][A-Z0-9_]*$/.test(config.apiKeyEnv)
+    ? config.apiKeyEnv
+    : 'api_key in config.toml';
+  const message = `Missing API key for ${config.providerName}. Set ${key}, or edit ${session.configStore.getConfigPath()} with /config open.`;
   renderer.status(paint(plain(message), 33, renderer.useColor));
   return true;
 }
@@ -85,7 +91,7 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
   const active = () => session.getActiveConfig();
   const model = () => {
     const config = active();
-    show(`${config.providerName} / ${config.model} (${config.protocol} · effort:${config.reasoningEffort ?? 'default'})`);
+    show(`${config.providerName} / ${config.model} (${config.protocol} · effort:${config.reasoningEffort ?? 'off'})`);
   };
   try {
     switch (command) {
@@ -108,6 +114,7 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         break;
       case '/resume':
       case '/new': {
+        if (command === '/resume' && !value && ctx.openPicker) { ctx.openPicker('resume'); break; }
         if (!session.engine.isQuiescent()) throw new Error('Use /stop before switching sessions.');
         if (command === '/new') session.reset();
         else if (!session.resumeSession(value || true)) throw new Error('Session not found.');
@@ -125,6 +132,7 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         break;
       case '/provider': {
         if (!value) {
+          if (ctx.openPicker) { ctx.openPicker('provider'); break; }
           const profiles = Object.values(session.configStore.load().providers);
           show(profiles.map(profile =>
             `${profile.name === active().providerName ? '●' : ' '} ${profile.name} · ${profile.protocol} · ${profile.defaultModel} · ${profile.apiKeyEnv ?? 'profile key'}`
@@ -153,18 +161,82 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         warnMissingKey(ctx);
         break;
       }
+      case '/models': {
+        const res = await session.getModelOptions({ forceRemote: value === 'refresh' });
+        const header = `Models (${res.source}${res.error ? ' · ' + res.error : ''}):`;
+        const lines = res.models.map(item => {
+          const mark = item.id === active().model ? '●' : ' ';
+          const ctxNote = item.contextWindowTokens ? ` · Ctx ${formatCompactTokens(item.contextWindowTokens)}` : '';
+          return `${mark} ${item.id}${ctxNote}`;
+        });
+        show([header, ...lines].join('\n'));
+        break;
+      }
       case '/model':
+        if (!value && ctx.openPicker) { ctx.openPicker('model'); break; }
+        if (value === 'list' || value === 'refresh') {
+          const res = await session.getModelOptions({ forceRemote: value === 'refresh' });
+          const header = `Models (${res.source}${res.error ? ' · ' + res.error : ''}):`;
+          const lines = res.models.map(item => {
+            const mark = item.id === active().model ? '●' : ' ';
+            const ctxNote = item.contextWindowTokens ? ` · Ctx ${formatCompactTokens(item.contextWindowTokens)}` : '';
+            return `${mark} ${item.id}${ctxNote}`;
+          });
+          show([header, ...lines].join('\n'));
+          break;
+        }
         if (value) session.setModel(value);
         model();
         break;
       case '/effort':
+        if (!value && ctx.openPicker) { ctx.openPicker('effort'); break; }
         if (value) session.setReasoningEffort(parseEffort(value));
         model();
         break;
+      case '/permission':
+      case '/permissions':
       case '/mode':
+        if (!value && ctx.openPicker) { ctx.openPicker('mode'); break; }
         if (value) session.setMode(normalizePermissionMode(value));
         show('Mode: ' + session.policy.getMode());
         break;
+      case '/stats':
+        if (value === 'live' && ctx.toggleTelemetryDrawer) ctx.toggleTelemetryDrawer();
+        else show(formatTelemetryCard(session.getTelemetry(), process.stdout.columns ?? 72, renderer.useColor));
+        break;
+      case '/context': {
+        if (value) {
+          const match = /^([\d.]+)(k|m)?$/i.exec(value.trim());
+          if (!match) throw new Error('Usage: /context [tokens]');
+          const multiplier = match[2]?.toLowerCase() === 'k' ? 1_000 : match[2]?.toLowerCase() === 'm' ? 1_000_000 : 1;
+          const tokens = Math.floor(Number(match[1]) * multiplier);
+          if (!Number.isSafeInteger(tokens) || tokens < 1) throw new Error('Context window must be a positive token count.');
+          session.setContextWindow(tokens);
+        }
+        show(`Context compaction waterline: ${session.getActiveConfig().contextWindowTokens}`);
+        break;
+      }
+      case '/config': {
+        const ensured = session.configStore.ensureConfigFile();
+        if (value === 'path') {
+          show(ensured.path);
+        } else if (value === 'open') {
+          const editor = process.platform === 'win32'
+            ? 'notepad.exe'
+            : process.env.VISUAL || process.env.EDITOR || (process.platform === 'darwin' ? 'open' : 'xdg-open');
+          const child = spawn(editor, [ensured.path], { detached: true, stdio: 'ignore' });
+          child.unref();
+          show(`${ensured.path}\n\u4fdd\u5b58\u540e\u8f93\u5165 /config \u5373\u53ef\u70ed\u91cd\u8f7d\u751f\u6548\u3002`);
+        } else if (value === '' || value === 'reload') {
+          session.reloadConfig();
+          show(`Reloaded ${ensured.path}`);
+          model();
+          warnMissingKey(ctx);
+        } else {
+          throw new Error('Usage: /config [reload|open|path]');
+        }
+        break;
+      }
       case '/undo':
         show((await session.undo()).message);
         break;

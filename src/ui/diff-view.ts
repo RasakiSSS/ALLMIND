@@ -54,10 +54,10 @@ export function formatToolDispatch(toolName: string, args: Record<string, unknow
       summary = toolName;
   }
   const compact = plain(summary).replace(/\s+/g, ' ');
-  return paint(compact.length > 180 ? compact.slice(0, 179) + '…' : compact, 36, useColor);
+  return paint('  ├─ ' + (compact.length > 180 ? compact.slice(0, 179) + '…' : compact), 2, useColor);
 }
 
 export function formatToolDone(toolName: string, ok: boolean, durationMs: number, useColor = true): string {
-  const label = `${ok ? '✓' : '✗'} ${plain(toolName)} · ${Math.round(durationMs)}ms`;
+  const label = `  └─ ${ok ? '✓' : '✗'} ${plain(toolName)} ${Math.round(durationMs)}ms`;
   return paint(label, ok ? 32 : 31, useColor);
 }

@@ -2,12 +2,16 @@ import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { TraceEvent } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
-import type { ApprovalDecision, ApprovalRequest } from '../types.js';
+import { parseEffortSetting, type ApprovalDecision, type ApprovalRequest } from '../types.js';
 import { completeSlashCommand, extractAtMentionToken, formatFileMention } from './completer.js';
 import { ComposerState } from './composer.js';
 import { handleSlashCommand, Studio, warnMissingKey } from './commands.js';
 import { formatDiffCard, paint, plain } from './diff-view.js';
 import { TerminalRenderer } from './terminal.js';
+import { formatLogoBanner, formatUserTurn } from './markdown.js';
+import { formatTelemetryCard, formatTelemetryStrip } from '../telemetry/format.js';
+import { buildEffortPicker, buildModePicker, buildModelPicker, buildModelPickerOptions, buildProviderPicker, buildResumePicker, SelectPicker, StepWizard } from './picker.js';
+import { formatCompactTokens } from '../telemetry/format.js';
 
 export { ComposerState } from './composer.js';
 
@@ -87,6 +91,11 @@ export class AllmindTui {
   private complete?: () => void;
   private pendingTab = false;
   private discardPaste = false;
+  private showTelemetry = false;
+  private picker?: SelectPicker<unknown>;
+  private pickerKind?: 'mode' | 'effort' | 'provider' | 'model' | 'resume';
+  private wizard?: StepWizard;
+  private wizardPaste?: string;
 
   constructor(
     readonly session: AllmindSession,
@@ -96,20 +105,119 @@ export class AllmindTui {
     private readonly output = process.stdout,
   ) {}
 
+  private loadModelPickerOptions(forceRemote: boolean): void {
+    const targetPicker = this.picker;
+    if (!targetPicker || this.pickerKind !== 'model') return;
+    if (forceRemote) {
+      targetPicker.title = 'Model (\u6b63\u5728\u5237\u65b0\u8fdc\u7a0b\u6a21\u578b\u5217\u8868...)';
+      this.dirty = true;
+    }
+    void this.session.getModelOptions({ forceRemote }).then(res => {
+      if (this.closed || this.picker !== targetPicker || this.pickerKind !== 'model') return;
+      const activeModel = this.session.getActiveConfig().model;
+      const entries = res.models.map(item => ({
+        id: item.id,
+        ...(item.contextWindowTokens ? { description: `Ctx ${formatCompactTokens(item.contextWindowTokens)}` } : {}),
+      }));
+      const title = res.source === 'remote'
+        ? `Model (\u5171 ${res.models.length} \u4e2a\u8fdc\u7a0b\u6a21\u578b \u00b7 \u8f93\u5165\u7b5b\u9009 \u00b7 Ctrl+R \u5237\u65b0)`
+        : res.source === 'config'
+          ? 'Model (\u672c\u5730\u914d\u7f6e \u00b7 \u8f93\u5165\u7b5b\u9009 \u00b7 Ctrl+R \u62c9\u53d6\u8fdc\u7a0b\u5217\u8868)'
+          : `Model (\u8fdc\u7a0b\u83b7\u53d6\u5931\u8d25: ${res.error ?? 'offline'})`;
+      targetPicker.setOptions(buildModelPickerOptions(entries, activeModel), title);
+      this.dirty = true;
+    }).catch(() => {
+      if (this.closed || this.picker !== targetPicker || this.pickerKind !== 'model') return;
+      targetPicker.title = 'Model (\u8fdc\u7a0b\u83b7\u53d6\u5931\u8d25)';
+      this.dirty = true;
+    });
+  }
+
+  private pickerOpen = (kind: 'mode' | 'effort' | 'provider' | 'model' | 'resume'): void => {
+    this.pickerKind = kind;
+    const config = this.session.getActiveConfig();
+    if (kind === 'mode') this.picker = buildModePicker(this.session.policy.getMode());
+    else if (kind === 'effort') this.picker = buildEffortPicker(config.reasoningEffort);
+    else if (kind === 'provider') this.picker = buildProviderPicker(Object.values(this.session.configStore.load().providers), config.providerName);
+    else if (kind === 'model') {
+      const profile = this.session.configStore.load().providers[config.providerName];
+      const configured = profile?.models?.length ? profile.models : [];
+      if (configured.length) {
+        this.picker = buildModelPicker(configured, config.model, 'Model (\u672c\u5730\u914d\u7f6e \u00b7 \u8f93\u5165\u7b5b\u9009 \u00b7 Ctrl+R \u62c9\u53d6\u8fdc\u7a0b\u5217\u8868)');
+      } else {
+        this.picker = buildModelPicker([config.model], config.model, 'Model (\u914d\u7f6e\u4e3a\u7a7a\uff0c\u6b63\u5728\u81ea\u52a8\u83b7\u53d6\u8fdc\u7a0b\u6a21\u578b\u5217\u8868...)');
+        this.loadModelPickerOptions(false);
+      }
+    } else this.picker = buildResumePicker(this.session.listSessions());
+    this.dirty = true;
+  };
+
+  private choosePicker(): void {
+    const value = this.picker?.current()?.value;
+    const kind = this.pickerKind;
+    this.picker = undefined;
+    this.pickerKind = undefined;
+    if (value === undefined) return;
+    if (value === '__custom__') { this.wizard = new StepWizard('Custom model', [{ key: 'model', label: 'Model name', placeholder: 'model-name' }]); return; }
+    if (value === '__custom_effort__') {
+      this.wizard = new StepWizard('Custom reasoning effort', [{ key: 'effort', label: 'Reasoning effort (e.g. max, minimal, auto)', placeholder: 'effort' }]);
+      return;
+    }
+    if (value === '__add__') {
+      this.wizard = new StepWizard('Custom provider', [
+        { key: 'name', label: 'Provider name' },
+        { key: 'protocol', label: 'Protocol', choices: ['openai-responses', 'openai-chat', 'anthropic', 'gemini'].map(value => ({ value, label: value })) },
+        { key: 'baseUrl', label: 'Base URL' }, { key: 'model', label: 'Default model' },
+        { key: 'apiKeyOrEnv', label: 'API Key (\u76f4\u63a5\u7c98\u8d34 sk-... \u6216\u586b\u73af\u5883\u53d8\u91cf\u540d\u5982 OPENAI_API_KEY)' },
+      ]);
+      return;
+    }
+    try {
+      if (typeof value !== 'string') return;
+      if (kind === 'resume') {
+        if (!this.session.engine.isQuiescent()) throw new Error('Use /stop before switching sessions.');
+        this.session.resumeSession(value);
+        this.renderer.reset();
+        this.studio.attach(this.session);
+        return;
+      }
+      if (kind === 'provider') {
+        this.session.setProvider(value);
+        return;
+      }
+      if (kind === 'model') {
+        this.session.setModel(value);
+        return;
+      }
+      if (kind === 'mode') {
+        this.session.setMode(value as 'plan' | 'auto-edit' | 'ask' | 'full-auto');
+        return;
+      }
+      if (kind === 'effort') {
+        this.session.setReasoningEffort(parseEffortSetting(value));
+        return;
+      }
+      if (['plan', 'auto-edit', 'ask', 'full-auto'].includes(value)) this.session.setMode(value as 'plan' | 'auto-edit' | 'ask' | 'full-auto');
+      else this.session.setReasoningEffort(parseEffortSetting(value));
+    } catch (error) { this.renderer.status(String(error)); }
+    this.dirty = true;
+  }
+
   private header(): void {
     const info = this.session.getWorkspaceInfo();
     const record = this.session.getSessionRecord();
     const config = this.session.getActiveConfig();
     const lines = [
-      '╭─ ALLMIND v0.2.0 · powered by flux-mind v2.1.0',
-      `│ Workspace  ${info.workspaceRoot} (${info.gitBranch ?? 'no branch'}, ${info.gitDirtyCount} dirty) · ${info.instructionFiles.length} instruction files`,
-      `│ Session    ${record.id} (${record.title})`,
-      `│ Model      ${config.providerName} / ${config.model} (${config.protocol} · effort:${config.reasoningEffort ?? 'default'})`,
-      `╰─ Mode      ${this.session.policy.getMode()}`,
+      'ALLMIND v0.3.0 | powered by flux-mind v2.1.0',
+      `Workspace  ${info.workspaceRoot} (${info.gitBranch ?? 'no branch'}, ${info.gitDirtyCount} dirty) | ${info.instructionFiles.length} instruction files`,
+      `Session    ${record.id} (${record.title})`,
+      `Model      ${config.providerName} / ${config.model} (${config.protocol} | effort:${config.reasoningEffort ?? 'off'})`,
+      `Mode       ${this.session.policy.getMode()}`,
     ];
+    this.renderer.status(formatLogoBanner(process.stdout.columns ?? 80, this.renderer.useColor));
     this.renderer.status(paint(plain(lines.join('\n')), 36, this.renderer.useColor));
     warnMissingKey(this);
-    this.renderer.status('Enter send · Alt+Enter or \\ newline · / commands · @ files · Ctrl+C stop/exit');
+    this.renderer.status('Enter send | Alt+Enter newline | / commands | @ files | Ctrl+T telemetry | Ctrl+C stop/exit');
   }
 
   onTrace(event: TraceEvent): void {
@@ -129,11 +237,10 @@ export class AllmindTui {
     const config = this.session.getActiveConfig();
     const engine = this.session.engine;
     const label = engine.isQuiescent()
-      ? '● Ready'
-      : `${spinner[this.frame % spinner.length]} ⚡ ${engine.getStatus().activeThoughts} fibers · ${this.currentTool || this.currentStep || 'working'}`;
-    const count = this.composer.buffer.split('\n').length;
-    const indicator = count > 1 ? ` [${count} lines]` : '';
-    return `${label}${indicator} │ ${config.providerName}/${config.model} [${config.reasoningEffort ?? 'default'}] │ ${this.session.policy.getMode()}`;
+      ? '\u25cf Ready'
+      : `${spinner[this.frame % spinner.length]} \u26a1 ${engine.getStatus().activeThoughts} fibers | ${this.currentTool || this.currentStep || 'working'}`;
+    const strip = formatTelemetryStrip(this.session.getTelemetry(), this.renderer.useColor);
+    return `${label} \u2502 ${strip} \u2502 Ctrl+T\n\u2500\u2500 ${config.providerName}/${config.model} [${config.reasoningEffort ?? 'off'}] | ${this.session.policy.getMode()} \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`;
   }
 
   private erase(): string {
@@ -152,7 +259,8 @@ export class AllmindTui {
     else if (this.reasoning) {
       rows.push(paint(clip('💭 ' + this.reasoning.slice(4 - width), width), 2, color));
     }
-    rows.push(paint(clip(this.status(), width), 36, color));
+    rows.push(...this.status().split('\n').map(line => paint(clip(line, width), 36, color)));
+    if (this.showTelemetry) rows.push(...formatTelemetryCard(this.session.getTelemetry(), width, color).split('\n'));
     const request = this.approvals[0]?.request;
     let row = rows.length;
     let column = 0;
@@ -162,10 +270,15 @@ export class AllmindTui {
       const compact = request.prefix ? '[y] Once  [a] Always  [n/Esc] Deny' : '[y] Once  [n/Esc] Deny';
       const label = prompt.length > width ? compact : prompt;
       rows.push(paint(clip(this.approvalInput || label, width), 33, color));
+    } else if (this.picker || this.wizard) {
+      rows.push(...(this.picker?.renderRows(width, color) ?? this.wizard!.renderRows(width, color)));
     } else {
       const popup = Math.min(6, this.choices.length, Math.max(0, height - rows.length - 1));
       const limit = Math.max(1, Math.min(8, height - rows.length - popup));
       const view = composerRows(this.composer, width, limit);
+      if (!this.composer.buffer && !this.choices.length) {
+        view.lines[0] = `› ${paint('输入任务，@ 引用文件，/ 打开命令，Ctrl+T 切换遥测面板', 2, color)}`;
+      }
       row += view.row;
       column = view.column;
       rows.push(...view.lines);
@@ -177,10 +290,9 @@ export class AllmindTui {
     }
 
     // Only erase our own rows. Completed output goes through normal terminal scrolling.
-    const padding = Math.max(0, this.renderedRows - rows.length - (scrollback.split('\n').length - 1));
     const up = rows.length - row - 1;
     this.output.write([
-      '\x1b[?25l', this.erase(), scrollback, '\n'.repeat(padding), rows.join('\n'), '\r',
+      '\x1b[?25l', this.erase(), scrollback, rows.join('\n'), '\r',
       up ? `\x1b[${up}A` : '',
       column ? `\x1b[${column}C` : '',
       request ? '' : '\x1b[?25h',
@@ -281,9 +393,9 @@ export class AllmindTui {
 
   async send(text: string): Promise<void> {
     if (!text.trim() || this.closed) return;
-    this.renderer.status(paint('› ' + plain(text), 1, this.renderer.useColor));
+    if (!text.trimStart().startsWith('/')) this.renderer.status(formatUserTurn(text, [], this.renderer.useColor));
     try {
-      if (!await handleSlashCommand(text.trim(), this) && !warnMissingKey(this)) {
+      if (!await handleSlashCommand(text.trim(), { ...this, openPicker: this.pickerOpen, toggleTelemetryDrawer: () => (this.showTelemetry = !this.showTelemetry) }) && !warnMissingKey(this)) {
         await this.session.submit(text);
       }
     } catch (error) {
@@ -313,10 +425,17 @@ export class AllmindTui {
     const name = key.name;
     if (name === 'paste-start') {
       this.discardPaste = this.approvals.length > 0;
+      if (this.wizard) { this.wizardPaste = ''; return; }
       state.startPaste();
       return;
     }
     if (name === 'paste-end') {
+      if (this.wizard && this.wizardPaste !== undefined) {
+        this.wizard.setInput(this.wizard.value() + this.wizardPaste);
+        this.wizardPaste = undefined;
+        this.dirty = true;
+        return;
+      }
       state.endPaste();
       this.discardPaste = false;
       this.refreshChoices();
@@ -326,8 +445,17 @@ export class AllmindTui {
       if (!this.discardPaste && value) state.insert(value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
       return;
     }
+    if (this.wizardPaste !== undefined) {
+      if (value) this.wizardPaste += value.replace(/[\r\n]+/g, '');
+      return;
+    }
     if (key.ctrl && name === 'c') {
       this.interrupt();
+      return;
+    }
+    if (key.ctrl && name === 't') {
+      this.showTelemetry = !this.showTelemetry;
+      this.dirty = true;
       return;
     }
     const approval = this.approvals[0];
@@ -353,11 +481,64 @@ export class AllmindTui {
       else if (name === 'n' || value === '3') approval.finish('deny');
       return;
     }
+    if (this.picker) {
+      if (key.ctrl && name === 'r' && this.pickerKind === 'model') {
+        this.loadModelPickerOptions(true);
+      } else if (name === 'escape') {
+        if (this.picker.searchable && this.picker.getQuery()) this.picker.clearQuery();
+        else { this.picker = undefined; this.pickerKind = undefined; }
+      } else if (name === 'up') this.picker.moveUp();
+      else if (name === 'down') this.picker.moveDown();
+      else if (name === 'backspace' && this.picker.searchable) this.picker.backspace();
+      else if (name === 'return' || name === 'enter') this.choosePicker();
+      else if (this.picker.searchable && value && !key.ctrl && !key.meta) this.picker.typeChar(plain(value));
+      this.dirty = true;
+      return;
+    }
+    if (this.wizard) {
+      const step = this.wizard.currentStep();
+      if (name === 'escape') { this.wizard.cancel(); this.wizard = undefined; }
+      else if (name === 'up') this.wizard.moveUp();
+      else if (name === 'down') this.wizard.moveDown();
+      else if (name === 'backspace') this.wizard.setInput(this.wizard.value().slice(0, -1));
+      else if (name === 'return' || name === 'enter') {
+        const result = this.wizard.submit();
+        if (result) {
+          this.wizard = undefined;
+          try {
+            if (result.model && Object.keys(result).length === 1) this.session.setModel(result.model);
+            else if (result.effort && Object.keys(result).length === 1) this.session.setReasoningEffort(parseEffortSetting(result.effort));
+            else if (result.name && result.protocol && result.baseUrl && result.model) {
+              const credential = result.apiKeyOrEnv ?? '';
+              const isEnvName = /^[A-Z][A-Z0-9_]{2,}$/.test(credential);
+              this.session.upsertProvider({ name: result.name, protocol: result.protocol as 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini', baseUrl: result.baseUrl, defaultModel: result.model, ...(isEnvName ? { apiKeyEnv: credential } : credential ? { apiKey: credential } : {}) });
+              this.session.setProvider(result.name);
+            }
+          } catch (error) {
+            this.renderer.status(plain(error instanceof Error ? error.message : String(error)));
+          }
+        }
+      } else if (!step?.choices && value && !key.ctrl && !key.meta) this.wizard.setInput(this.wizard.value() + value);
+      this.dirty = true;
+      return;
+    }
     if (key.ctrl && name === 'd' && !state.buffer) {
       this.exit();
       return;
     }
     if (name === 'return' || name === 'enter') {
+      if (this.choices.length) {
+        const choice = this.choices[this.selection];
+        if (choice && !choice.label.startsWith('/')) { this.acceptChoice(); return; }
+        if (choice && choice.label.startsWith('/') && state.buffer.trim() !== choice.replacement.trim()) {
+          state.clear();
+          state.insert(choice.replacement.trimEnd());
+          this.refreshChoices();
+          const commandText = state.submit();
+          void this.send(commandText);
+          return;
+        }
+      }
       const slash = state.buffer[state.cursor - 1] === '\\';
       if (key.meta || slash) {
         if (slash && !key.meta) state.backspace();
@@ -427,6 +608,7 @@ export class AllmindTui {
         this.dirty = true;
       });
       this.session.approvals.setHandler(this.approve);
+      this.session.telemetry.onUpdate(() => { this.dirty = true; });
       this.header();
       timer = setInterval(() => {
         this.frame++;

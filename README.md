@@ -2,22 +2,25 @@
 
 Codex-style CLI coding agent powered by the [`flux-mind`](https://github.com/RasakiSSS/flux-mind) v2.1.0 elastic-fiber microkernel.
 
-Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines concurrent elastic fibers, real-time mid-flight steering, and Epoch-guarded writes with a modern agent workflow: global `~/.allmind/` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & reasoning-effort hot-swapping, 4-tier permissions with interactive approvals & `/undo`, and an anchored-bottom ANSI TUI.
+Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines concurrent elastic fibers, real-time mid-flight steering, and Epoch-guarded writes with a modern agent workflow: global `~/.allmind/config.toml` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & `off`-default reasoning-effort switching, automatic remote model discovery when `models` is empty, 4-tier permissions with interactive approvals & `/undo`, Antigravity-style live LLM telemetry, and an anchored-bottom ANSI TUI.
 
-## Highlights (v0.2.0)
+## Highlights (v0.3.0)
 
-- **Workspace-Aware & Persistent Sessions (`~/.allmind/`)**:
-  - Automatically detects workspace root, Git branch & dirty status, and merges `~/.allmind/AGENTS.md` with project `<workspace>/AGENTS.md` and `ALLMIND.md`.
-  - Auto-saves workspace-scoped sessions (`~/.allmind/sessions/<workspace>/`) including conversation/tool turns and `flux-mind` `BlackboardSerializedState` snapshots (`exportBlackboard` / `importBlackboard`).
-  - Resume anytime with `allmind -c` (continue latest), `allmind -r [id]`, or `/sessions` and `/resume` inside the TUI.
-- **Multi-Provider, 4 Protocols, Reasoning Effort & Streaming (`flux-mind` v2.1.0)**:
-  - Native support for `openai-responses`, `openai-chat`, `anthropic`, and `gemini` protocols with `reasoningEffort` (`none` | `minimal` | `low` | `medium` | `high` | `xhigh`) and SSE streaming (`onStream`).
-  - Hot-swap `/provider`, `/model`, and `/effort` live mid-session without resetting Blackboard state or archived Fiber snapshots; optional `probeModel` routes spawned child reader fibers to a lighter model.
-- **4-Tier Permissions, Inline Approvals & `/undo`**:
-  - `plan` (read-only exploration), `auto-edit` (default in interactive TUI: auto-applies workspace edits with undo snapshots and safe read-only shell commands, prompts for mutating shell commands), `ask` (prompts with Unified Diff preview on edits and shell), `full-auto` (default in headless `exec`, retaining `.git`, `.env`, workspace containment, and destructive-command guards).
-  - Supports `"Always allow prefix in this workspace"` persisted under `~/.allmind/approvals/` and `/undo` to revert recent file writes/edits.
-- **Zero-Bloat Codex-Style Interactive ANSI TUI**:
-  - Scrollback-preserving bottom-anchored HUD with animated multi-fiber status bar, multi-line composer with bracketed-paste protection (pasting multi-line code never splits into separate submissions), live `/` slash-command completion, `@file` fuzzy workspace picker & context injection, colored Unified Diff cards, inline `[y]/[a]/[n]` approvals, and `/studio [port]` live Web DevTools attachment.
+- **Clean Global TOML Config (`~/.allmind/config.toml`) & `/config` Hot-Reload**:
+  - Auto-created on first run with official `openai` (`openai-responses`) and `deepseek` (`openai-chat`) presets plus clear inline comments; also supports `anthropic` and `gemini` protocols.
+  - Edit anytime via `/config open` and apply live without restarting via `/config` (or `/config reload`).
+  - **Codex-Style Reasoning Effort (`off` default)**: Unconfigured `reasoning_effort` defaults strictly to `off` (omitted from API requests); configure `default_reasoning_effort` or per-provider `reasoning_effort` (`off` | `low` | `medium` | `high` | `xhigh` | `max` | custom via `More reasoning...`), and unsupported models fail fast in red with no silent mutation.
+  - **Persistent Selection Memory**: Switching `/provider`, `/model`, `/effort`, or `/permission` automatically saves your selection to `~/.allmind/config.toml` so the next `allmind` launch restores it automatically.
+  - **Automatic Model List Discovery**: When a provider's `models` array is empty/omitted in `config.toml`, `/model` automatically fetches available models from the provider's remote `/models` endpoint with live type-to-filter search (`Ctrl+R` refreshes); when `models = [...]` is explicitly configured, `/model` displays your curated shortlist directly.
+- **Antigravity-Style Live LLM Telemetry (`Ctrl+T` / `/stats`)**:
+  - Real-time compact status strip (`tok/s · TTFT · Ctx/Waterline (%) · Out`) directly in the bottom HUD.
+  - Press `Ctrl+T` anytime (even mid-stream) to toggle the live 2-section telemetry card showing current generation (`流式 tok/s`, `端到端 tok/s`, `TTFT`, `当前上下文 + KV 缓存命中率`, `思考链/正文输出量`, `本轮合计`) and cumulative session totals (`压缩水位线`, `累计输入与缓存命中率`, `累计输出量`), persisted across sessions.
+- **Refined Terminal HCI & Interactive Pickers**:
+  - Opening `ALLMIND` ASCII banner, clear visual turn hierarchy (`❯` user turns, tree-indented `├─`/`└─` tool logs, ANSI Markdown headings/code blocks, red/green Unified Diff cards), and zero-jump scrollback rendering.
+  - Inline arrow-key HUD selectors for `/mode`, `/effort`, `/provider` (with paste-enabled wizard supporting direct API keys or env vars), `/model` (searchable), and `/resume`.
+- **Workspace-Aware Sessions & 4-Tier Permissions**:
+  - Auto-detects Git root/branch/dirty status, merges `~/.allmind/AGENTS.md` with `<workspace>/AGENTS.md` and `ALLMIND.md`, and saves sessions + `flux-mind` Blackboard snapshots under `~/.allmind/sessions/` (`allmind -c`, `allmind -r [id]`).
+  - Modes: `plan` (read-only), `auto-edit` (interactive default with `/undo` snapshots & shell approvals), `ask` (Diff + Shell approvals), `full-auto` (`exec` default).
 
 ## Quick Start
 
@@ -26,69 +29,51 @@ Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines 
 ```bash
 npm install
 npm run build
+# Optional: expose `allmind` globally on PATH
+npm link
 ```
 
 > `.npmrc` includes `allow-git=root` so npm 12+ can fetch the root `flux-mind` GitHub dependency without permitting transitive git packages.
 
-### 2. Configure Credentials
+### 2. Configure `~/.allmind/config.toml`
 
-Either configure providers globally in `~/.allmind/config.json` (or via `/provider set` inside the TUI), set standard environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, or `LLM_API_KEY`), or copy `.env.example` to `.env`.
+Run `allmind` once (or `/config open` inside the TUI) to generate `~/.allmind/config.toml`:
+
+```toml
+default_provider = "openai"
+default_mode = "auto-edit"
+# default_model = "gpt-5-codex"
+# default_reasoning_effort = "off" # off | minimal | low | medium | high | xhigh
+
+[providers.openai]
+protocol = "openai-responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY" # or set api_key = "sk-..." directly
+default_model = "gpt-5-codex"
+# models = ["gpt-5-codex", "gpt-5"] # Leave omitted/empty to auto-fetch from /models
+
+[providers.deepseek]
+protocol = "openai-chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+default_model = "deepseek-chat"
+```
 
 ### 3. Run ALLMIND
 
 ```bash
-# Start interactive Codex-style TUI in the current workspace
-npm run dev
-
-# Continue the most recent session for this workspace
-npm run dev -- -c
-
-# Start in another repository with Anthropic + high reasoning effort + Studio UI
-npm run dev -- --cwd /path/to/repo --provider anthropic --effort high --studio 4399
-
-# Run a headless one-shot task (defaults to full-auto; supports --json)
-npm run dev -- exec "Inspect src/ and run npm test"
-
-# Or run the compiled binary directly
-node dist/cli.js --help
+allmind                                  # Interactive TUI in current workspace
+allmind -c                               # Continue latest workspace session
+allmind --provider deepseek              # Launch with DeepSeek preset
+allmind exec "Inspect src/ and run tests" # Headless one-shot execution
 ```
 
-## CLI Options
+## Key Shortcuts & Slash Commands
 
-| Flag | Description |
-| --- | --- |
-| `exec <prompt>` / `-p, --prompt <prompt>` | Run a single headless task and exit when quiescent (`-` reads prompt from stdin) |
-| `-c, --continue` | Resume the most recent saved session for the workspace |
-| `-r, --resume [id]` | Resume a specific session by ID/prefix (or latest if omitted) |
-| `--cwd <dir>` | Set workspace root directory |
-| `--provider <name>` | Select a configured provider profile (`openai`, `openai-chat`, `anthropic`, `gemini`, `deepseek`, or custom) |
-| `--protocol <protocol>` | Override protocol (`openai-chat` \| `openai-responses` \| `anthropic` \| `gemini`) |
-| `--model <name>` | Override model name |
-| `--effort <level>` | Set reasoning effort (`none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh`) |
-| `--mode <mode>` | Permission mode: `plan` \| `auto-edit` \| `ask` \| `full-auto` (aliases: `read-only`, `workspace-write`) |
-| `--allow-outside` | Permit file paths outside the workspace root |
-| `--studio [port]` | Attach `flux-mind` Studio web UI (default port: `4399`) |
-| `--trace <file>` | Write `flux-mind` JSONL trace events to a file |
-| `-v, --verbose` / `-q, --quiet` / `--json` | Verbose fiber traces / quiet mode / structured JSONL output in `exec` mode |
-
-## Interactive Slash Commands
-
-| Command | Action |
-| --- | --- |
-| `/help` | List available commands |
-| `/workspace` | Show workspace root, Git branch/dirty count, and loaded `AGENTS.md` files |
-| `/sessions` | List saved sessions for the current workspace |
-| `/resume [id]` | Switch to a saved session and restore its Blackboard snapshot |
-| `/rename <title>` | Rename the current session |
-| `/provider [name \| set ...]` | List, switch, or add a provider profile in `~/.allmind/config.json` |
-| `/model [name]` | Hot-swap the active model mid-session |
-| `/effort [level]` | Hot-swap `reasoningEffort` mid-session |
-| `/mode [plan\|auto-edit\|ask\|full-auto]` | Show or switch permission mode |
-| `/undo` | Revert the most recent file edit or creation |
-| `/diff` | Display Unified Diffs recorded in the current session |
-| `/board` / `/status` | Inspect Blackboard entries or `FluxEngine` status |
-| `/studio [port]` | Attach and open `flux-mind` Studio web UI |
-| `/verbose` / `/stop` / `/new` / `/exit` | Toggle traces / abort active fibers & shell / start fresh session / exit |
+- **Shortcuts**: `Enter` send / smart-complete · `Alt+Enter` or `\` newline · `Tab` complete `/` or `@file` · `Ctrl+T` toggle live telemetry drawer · `Ctrl+R` refresh remote models in `/model` · `Ctrl+C` stop / clear / exit
+- **Config & Models**: `/config [reload|open|path]`, `/provider`, `/model [name|list|refresh]`, `/models [refresh]`, `/effort [off|low|medium|high|xhigh|max|<custom>]`
+- **Telemetry & Context**: `/stats [live]`, `/context [tokens]`
+- **Workspace & Session**: `/workspace`, `/sessions`, `/resume [id]`, `/rename <title>`, `/permission` (`/mode`), `/undo`, `/diff`, `/board`, `/status`, `/studio [port]`, `/verbose`, `/stop`, `/new`, `/exit`
 
 ## Testing
 

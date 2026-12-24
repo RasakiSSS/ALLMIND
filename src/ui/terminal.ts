@@ -2,6 +2,7 @@ import type { Writable } from 'node:stream';
 import type { FiberStreamEvent, SurfaceOutput, TraceEvent } from 'flux-mind';
 import type { FileEditDiffRecord } from '../types.js';
 import { formatDiffCard, formatToolDispatch, formatToolDone, paint, plain } from './diff-view.js';
+import { renderMarkdown } from './markdown.js';
 
 interface Preview {
   text: string;
@@ -112,6 +113,13 @@ export class TerminalRenderer {
       .filter(text => message.startsWith(text))
       .sort((a, b) => b.length - a.length)[0] ?? '';
     if (!streamed && this.openLine === thoughtId) this.finishLine();
+    if (!streamed) {
+      this.finishLine();
+      this.write(this.surfaceStream, renderMarkdown(message, this.useColor) + '\n');
+      this.openLine = undefined;
+      this.previews.delete(thoughtId);
+      return;
+    }
     this.append(thoughtId, message.slice(streamed.length));
     if (this.openLine === thoughtId) this.finishLine();
     this.previews.delete(thoughtId);
