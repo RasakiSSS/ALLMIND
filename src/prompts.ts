@@ -1,10 +1,10 @@
 import type { PermissionMode, WorkspaceInfo } from './types.js';
 
 const permissions: Record<PermissionMode, string> = {
-  plan: 'Inspect files and propose changes. File writes and shell commands are disabled.',
-  'auto-edit': 'Edit workspace files directly. Shell commands require approval unless read-only or preapproved.',
-  ask: 'Request approval for every file change and every shell command.',
-  'full-auto': 'Run commands and edit files directly within workspace policy.',
+  'read-only': 'Inspect workspace files and run safe read-only commands (e.g. git status/diff/log, ls, tsc --noEmit). File writes and mutating shell commands are disabled.',
+  ask: 'Request approval for every workspace file change and every shell command.',
+  'workspace-write': 'Edit workspace files and run routine workspace commands directly. High-risk or outside-workspace actions require approval.',
+  'full-access': 'Full access inside and outside the workspace without approval prompts (catastrophic host-wipe protections remain active).',
 };
 
 export function buildAllmindInstructions(ctx: Pick<WorkspaceInfo, 'workspaceRoot'>

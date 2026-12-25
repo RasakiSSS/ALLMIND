@@ -8,7 +8,7 @@ import { createLLMProvider, ToolRegistry } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { parseConfigToml, serializeConfigToml } from './config/toml.js';
 import { fetchProviderModels } from './config/models.js';
-import { ApprovalBroker, extractCommandPrefix, isSafeReadOnlyShellCommand } from './security/approvals.js';
+import { ApprovalBroker, extractCommandPrefix, isHighRiskOrOutsideShellCommand, isSafeReadOnlyShellCommand } from './security/approvals.js';
 import { SessionStore } from './session/store.js';
 import { createCodingTools } from './tools/index.js';
 import { normalizePermissionMode, type ApprovalRequest, type ApprovalDecision } from './types.js';
@@ -28,7 +28,7 @@ import { TelemetryTracker } from './telemetry/tracker.js';
 import { extractUsageFromPayload } from './telemetry/fetch-tap.js';
 import { formatTelemetryCard, formatTelemetryStrip } from './telemetry/format.js';
 import { formatLogoBanner, renderMarkdown } from './ui/markdown.js';
-import { buildEffortPicker, SelectPicker, StepWizard } from './ui/picker.js';
+import { buildEffortPicker, buildModePicker, SelectPicker, StepWizard } from './ui/picker.js';
 
 let passed = 0;
 async function check(name: string, test: () => Promise<void> | void): Promise<void> {
@@ -90,11 +90,20 @@ try {
   await check('Permission mode gates tools', async () => {
     policy.setMode('read-only');
     await call('list_dir', {});
+    await call('run_shell', { command: 'pwd' });
     await assert.rejects(call('write_file', { path: 'a', content: 'x' }));
     await assert.rejects(call('edit_file', { path: 'a', oldText: 'x', newText: 'y' }));
     await assert.rejects(call('run_shell', { command: 'echo nope' }));
     policy.setMode('workspace-write');
     await call('write_file', { path: 'a', content: 'x' });
+    await assert.rejects(call('write_file', { path: '../outside/ext.txt', content: 'blocked' }));
+    policy.setMode('full-access');
+    assert.equal(policy.isAllowOutsideWorkspace(), true);
+    await call('write_file', { path: '../outside/ext.txt', content: 'allowed' });
+    assert.match(await call('read_file', { path: '../outside/ext.txt' }), /allowed/);
+    policy.setMode('workspace-write');
+    assert.equal(policy.isAllowOutsideWorkspace(), false);
+    await assert.rejects(call('read_file', { path: '../outside/ext.txt' }));
   });
 
   await check('File tools write, read, edit, list, and search', async () => {
@@ -220,11 +229,14 @@ try {
   const offline = scriptedProvider(async () => ({ content: '', toolCalls: [tool('die', {})] }));
 
   await check('Mode defaults, aliases and strict command classification', () => {
-    assert.equal(normalizePermissionMode(), 'auto-edit');
-    assert.equal(normalizePermissionMode('read-only'), 'plan');
-    assert.equal(normalizePermissionMode('workspace-write'), 'full-auto');
+    assert.equal(normalizePermissionMode(), 'workspace-write');
+    assert.equal(normalizePermissionMode('plan'), 'read-only');
+    assert.equal(normalizePermissionMode('auto-edit'), 'workspace-write');
+    assert.equal(normalizePermissionMode('approve-for-me'), 'workspace-write');
+    assert.equal(normalizePermissionMode('ask-for-approval'), 'ask');
+    assert.equal(normalizePermissionMode('full-auto'), 'full-access');
     assert.throws(() => normalizePermissionMode('invalid'), /Invalid permission mode/);
-    for (const mode of ['plan', 'auto-edit', 'ask', 'full-auto']) {
+    for (const mode of ['read-only', 'ask', 'workspace-write', 'full-access']) {
       assert.equal(normalizePermissionMode(mode), mode);
     }
     for (const command of ['git status -sb', 'git diff', 'git log --oneline', 'pwd', 'node -v', 'tsc --noEmit']) {
@@ -232,6 +244,12 @@ try {
     }
     for (const command of ['ls > x', 'pwd; ls', 'git branch new', 'git diff --output=x', 'ls | echo', 'node script']) {
       assert.ok(!isSafeReadOnlyShellCommand(command), command);
+    }
+    for (const command of ['npm test', 'tsx src/test-allmind.ts', 'echo hello', 'git status -sb']) {
+      assert.ok(!isHighRiskOrOutsideShellCommand(command, root), command);
+    }
+    for (const command of ['rm -rf dist', 'Remove-Item a.txt', 'git push', 'git reset --hard', 'curl https://example.invalid', 'npm install x', 'cat ../outside/file']) {
+      assert.ok(isHighRiskOrOutsideShellCommand(command, root), command);
     }
     assert.equal(extractCommandPrefix('npm run build -- --watch'), 'npm run build');
   });
@@ -248,20 +266,21 @@ try {
       return decision;
     });
     await shell('pwd');
+    await shell('echo routine');
     assert.equal(requests.length, 0);
-    await shell('echo first');
+    await shell('echo ../first');
     assert.equal(requests.length, 1);
     decision = 'allow_prefix';
-    await shell('echo second');
-    await shell('echo third');
+    await shell('echo ../second');
+    await shell('echo ../third');
     assert.equal(requests.length, 2);
     const restored = new ApprovalBroker(options);
-    assert.ok(restored.isPrefixAllowed('echo fourth'));
+    assert.ok(restored.isPrefixAllowed('echo ../fourth'));
     assert.ok(!restored.isPrefixAllowed('echoes'));
     assert.ok(!restored.isPrefixAllowed('echo x && pwd'));
-    assert.ok(!new ApprovalBroker({ ...options, workspaceRoot: outside }).isPrefixAllowed('echo fourth'));
+    assert.ok(!new ApprovalBroker({ ...options, workspaceRoot: outside }).isPrefixAllowed('echo ../fourth'));
     decision = 'deny';
-    await assert.rejects(shell('exit 4'), /Permission denied/);
+    await assert.rejects(shell('curl https://example.invalid'), /Permission denied/);
     guard.setMode('ask');
     await assert.rejects(shell('pwd'), /Permission denied/);
     await assert.rejects(shell('echo fifth'), /Permission denied/);
@@ -275,6 +294,11 @@ try {
     decision = 'allow_once';
     await edit();
     assert.equal(await fs.readFile(target, 'utf8'), 'new\n');
+    decision = 'deny';
+    guard.setMode('full-access');
+    const countBeforeFull = requests.length;
+    await shell('echo ../full-access-ok');
+    assert.equal(requests.length, countBeforeFull);
     const controller = new AbortController();
     controller.abort();
     await assert.rejects(broker.requestApproval({
@@ -367,7 +391,7 @@ try {
     const raw = `# global comment
 version = 1
 default_provider = "my-proxy" # inline comment
-default_mode = "auto-edit"
+default_mode = "workspace-write"
 [providers."my-proxy"]
 protocol = "openai-chat"
 base_url = "https://example.test/v1#fragment"
@@ -386,7 +410,7 @@ stream = true
     assert.equal(parsed.providers?.['my-proxy']?.apiKey, 'literal#key');
     assert.deepEqual(parsed.providers?.['my-proxy']?.models, ['one', 'two']);
     assert.equal(parsed.providers?.['my-proxy']?.contextWindowTokens, 272_000);
-    const config = { version: 1 as const, defaultProvider: 'my-proxy', defaultMode: 'auto-edit' as const, providers: parsed.providers as NonNullable<typeof parsed.providers> };
+    const config = { version: 1 as const, defaultProvider: 'my-proxy', defaultMode: 'workspace-write' as const, providers: parsed.providers as NonNullable<typeof parsed.providers> };
     const serialized = serializeConfigToml(config);
     assert.deepEqual(parseConfigToml(serialized), config);
     const store = new ConfigStore({ homeDir: path.join(temp, 'toml-home') });
@@ -495,7 +519,7 @@ stream = true
       assert.equal(resumed.getActiveConfig().providerName, 'openai');
       assert.equal(resumed.getActiveConfig().model, 'override');
       assert.equal(resumed.getActiveConfig().reasoningEffort, 'low');
-      assert.equal(resumed.policy.getMode(), 'plan');
+      assert.equal(resumed.policy.getMode(), 'read-only');
       assert.equal(resumed.getSessionRecord().id, id);
     } finally {
       resumed.dispose();
@@ -604,6 +628,7 @@ stream = true
 
   await check('Slash and file token completion', () => {
     assert.deepEqual(completeSlashCommand('/mo').map(spec => spec.name), ['/model', '/models', '/mode']);
+    assert.deepEqual(completeSlashCommand('/pe').map(spec => spec.name), ['/permissions']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
     assert.equal(completeSlashCommand('/').length, 23);
@@ -750,7 +775,7 @@ stream = true
   });
 
   await check('CLI argument parsing', () => {
-    assert.equal(parseCliArgs(['exec', 'run']).mode, 'full-auto');
+    assert.equal(parseCliArgs(['exec', 'run']).mode, 'workspace-write');
     assert.equal(parseCliArgs(['-p', 'run', '--mode', 'ask']).mode, 'ask');
     assert.equal(parseCliArgs(['-c']).continueLatest, true);
     assert.equal(parseCliArgs(['-r']).resumeSessionId, true);
@@ -762,7 +787,7 @@ stream = true
     assert.equal(args.providerName, 'test');
     assert.equal(args.protocol, 'gemini');
     assert.equal(args.effort, 'xhigh');
-    assert.equal(args.mode, 'full-auto');
+    assert.equal(args.mode, 'workspace-write');
     assert.equal(args.studioPort, 4500);
     assert.equal(args.json, true);
     assert.throws(() => parseCliArgs(['--mode', 'bad']));
@@ -774,7 +799,11 @@ stream = true
     assert.equal(parseCliArgs(['exec', 'do']).prompt, 'do');
     assert.equal(parseCliArgs(['-p', 'do']).command, 'exec');
     assert.equal(parseCliArgs(['--cwd', 'x']).cwd, 'x');
-    assert.equal(parseCliArgs(['--mode', 'read-only']).mode, 'plan');
+    assert.equal(parseCliArgs(['--mode', 'read-only']).mode, 'read-only');
+    assert.equal(parseCliArgs(['--mode', 'plan']).mode, 'read-only');
+    assert.equal(parseCliArgs(['--mode', 'auto-edit']).mode, 'workspace-write');
+    assert.equal(parseCliArgs(['--mode', 'full-auto']).mode, 'full-access');
+    assert.equal(parseCliArgs(['--mode', 'full-access']).mode, 'full-access');
     assert.equal(parseCliArgs(['--studio']).studioPort, 4399);
     assert.equal(parseCliArgs(['--json']).json, true);
     assert.equal(parseCliArgs(['--help']).command, 'help');
@@ -915,8 +944,14 @@ stream = true
     assert.equal(store.resolveActiveProvider({ providerName: 'misplaced' }).hasApiKey, true);
   });
 
-  await check('/permission, custom/max /effort picker, and persistent provider memory across sessions', async () => {
+  await check('/permissions, custom/max /effort picker, and persistent provider memory across sessions', async () => {
     const persistHome = path.join(temp, 'persist-selection');
+    const modePicker = buildModePicker('workspace-write');
+    assert.deepEqual(
+      modePicker.options.map(o => o.value),
+      ['read-only', 'ask', 'workspace-write', 'full-access'],
+    );
+    assert.equal(modePicker.current()?.value, 'workspace-write');
     const effortPicker = buildEffortPicker();
     assert.deepEqual(
       effortPicker.options.map(o => o.value),
@@ -929,6 +964,9 @@ stream = true
     try {
       const out = new PassThrough();
       const ctx = { session: s1, renderer: new TerminalRenderer(out, out, false, false, false), studio: new Studio(), exit() {} };
+      await handleSlashCommand('/permissions full-access', ctx);
+      assert.equal(s1.policy.getMode(), 'full-access');
+      assert.equal(s1.policy.isAllowOutsideWorkspace(), true);
       await handleSlashCommand('/permission ask', ctx);
       assert.equal(s1.policy.getMode(), 'ask');
       s1.setProvider('deepseek');
@@ -937,6 +975,18 @@ stream = true
     } finally {
       s1.dispose();
     }
+
+    // Legacy session JSON with "mode": "auto-edit" normalizes cleanly on load
+    const sessionStore = new SessionStore({ homeDir: persistHome });
+    const legacyRecord = sessionStore.createSession({
+      workspaceRoot: root,
+      provider: 'openai',
+      protocol: 'openai-responses',
+      model: 'gpt-5-codex',
+      mode: 'auto-edit' as unknown as 'workspace-write',
+    });
+    sessionStore.saveSession(legacyRecord);
+    assert.equal(sessionStore.loadSession(root, legacyRecord.id)?.mode, 'workspace-write');
 
     // Brand-new session (no resume!) remembers last selected provider, model, effort, and permission mode
     const s2 = await createAllmindSession({ homeDir: persistHome, workspaceRoot: root, provider: offline });

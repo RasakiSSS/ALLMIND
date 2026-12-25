@@ -1,4 +1,4 @@
-import { extractCommandPrefix, isSafeReadOnlyShellCommand } from '../security/approvals.js';
+import { extractCommandPrefix, isHighRiskOrOutsideShellCommand, isSafeReadOnlyShellCommand } from '../security/approvals.js';
 import type { CodingToolOptions } from './index.js';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -57,8 +57,13 @@ export function registerShellTool(
       if (signal?.aborted) throw new Error('Shell command aborted');
       const { approvals } = options ?? {};
       const mode = policy.getMode();
-      if (mode === 'ask' || (mode === 'auto-edit'
-        && !isSafeReadOnlyShellCommand(command) && !approvals?.isPrefixAllowed(command))) {
+      const needsApproval = mode === 'ask' || (
+        mode === 'workspace-write'
+        && !isSafeReadOnlyShellCommand(command)
+        && isHighRiskOrOutsideShellCommand(command, policy.getWorkspaceRoot())
+        && !approvals?.isPrefixAllowed(command)
+      );
+      if (needsApproval) {
         const decision = await approvals?.requestApproval({
           kind: 'shell',
           toolName: 'run_shell',

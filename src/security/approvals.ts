@@ -42,6 +42,35 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
   }
 }
 
+export function isHighRiskOrOutsideShellCommand(command: string, workspaceRoot?: string): boolean {
+  if (/(?:^|[\s"'=:/\\])\.\.(?:[\\/]|$|[\s"'])/.test(command)) return true;
+  if (/(?:^|[\s"'=])~[\\/]/.test(command)) return true;
+  if (workspaceRoot) {
+    const normalizeDrive = (value: string): string => process.platform === 'win32'
+      ? value.replace(/^([a-z]):/i, (_match, drive: string) => `${drive.toUpperCase()}:`)
+      : value;
+    const normRoot = normalizeDrive(path.resolve(workspaceRoot));
+    const isOutside = (candidate: string): boolean => {
+      const normTarget = normalizeDrive(path.resolve(candidate));
+      const rel = path.relative(normRoot, normTarget);
+      return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    };
+    for (const match of command.matchAll(/[a-zA-Z]:[\\/][^\s"'`|;&<>()]*/g)) {
+      if (isOutside(match[0])) return true;
+    }
+    for (const match of command.matchAll(/(?:^|[\s"'=])(\/(?:etc|var|usr|home|root|tmp|opt|mnt|Volumes|Users)(?:\/[^\s"'`|;&<>()]*)?)/g)) {
+      if (match[1] && isOutside(match[1])) return true;
+    }
+  }
+  if (/\b(?:rm|del|erase|rmdir|rd|remove-item|ri|shred)\b/i.test(command)) return true;
+  if (/\bgit\s+(?:push|reset\s+--hard|clean\b|checkout\s+--|restore\s+(?:--staged\s+)?\.|branch\s+-D|rebase\b)/i.test(command)) return true;
+  if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|ssh|scp|sftp|nc|netcat|telnet)\b/i.test(command)) return true;
+  if (/\b(?:npm|pnpm|yarn|pip|pip3|cargo|dotnet)\s+(?:install|i|add|uninstall|remove|publish|link)\b/i.test(command)) return true;
+  if (/\b(?:sudo|su|runas|reg|regedit|sc|netsh|schtasks|shutdown|reboot|taskkill|stop-process|kill|killall|pkill|chmod|chown|icacls|set-executionpolicy)\b/i.test(command)) return true;
+  if (/-Verb\s+RunAs\b/i.test(command)) return true;
+  return false;
+}
+
 export function extractCommandPrefix(command: string): string {
   const tokens = command.trim().split(/\s+/);
   const length = tokens[0] === 'npm' && tokens[1] === 'run' ? 3

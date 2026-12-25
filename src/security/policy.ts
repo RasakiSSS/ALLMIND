@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { isSafeReadOnlyShellCommand } from './approvals.js';
 import { normalizePermissionMode } from '../types.js';
 import type { PermissionMode, WorkspacePolicyOptions } from '../types.js';
 
@@ -27,15 +28,15 @@ export class WorkspacePolicy {
   setMode(mode: NonNullable<WorkspacePolicyOptions['mode']>): void {
     this.mode = normalizePermissionMode(mode);
   }
-  isAllowOutsideWorkspace(): boolean { return this.allowOutsideWorkspace; }
+  isAllowOutsideWorkspace(): boolean { return this.allowOutsideWorkspace || this.mode === 'full-access'; }
 
   async resolvePath(
     rawPath: string,
     intent: 'read' | 'write',
   ): Promise<{ absPath: string; relPath: string }> {
     if (!rawPath.trim()) throw new Error('Path cannot be empty.');
-    if (intent === 'write' && this.mode === 'plan') {
-      throw new Error('Permission denied (mode=plan): write operations are disabled. Surface the proposed change or ask the user to run /mode auto-edit.');
+    if (intent === 'write' && this.mode === 'read-only') {
+      throw new Error('Permission denied (mode=read-only): write operations are disabled. Surface the proposed change or ask the user to run /permissions workspace-write.');
     }
 
     const requested = path.resolve(this.workspaceRoot, rawPath);
@@ -61,7 +62,7 @@ export class WorkspacePolicy {
       : value;
     const rel = path.relative(normalizeDrive(this.workspaceRoot), normalizeDrive(absPath));
     const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
-    if (outside && !this.allowOutsideWorkspace) {
+    if (outside && !this.isAllowOutsideWorkspace()) {
       throw new Error(`Permission denied: path is outside workspace: ${rawPath}`);
     }
     const relPath = rel.split(path.sep).join('/') || '.';
@@ -80,12 +81,12 @@ export class WorkspacePolicy {
 
   async assertShellAllowed(command: string, rawCwd?: string): Promise<{ cwd: string; relCwd: string }> {
     if (!command.trim()) throw new Error('Shell command cannot be empty.');
-    if (this.mode === 'plan') {
-      throw new Error('Permission denied (mode=plan): shell commands are disabled. Surface the suggested command or ask the user to switch to /mode auto-edit.');
-    }
     const catastrophic = /rm\s+-r[fF].*\s\/($|\s)|rm\s+-f[rR].*\s\/($|\s)|format-volume|clear-disk|(?:rd|rmdir)\s+\/s\s+\/q\s+c:\\|mkfs\.|dd\s+if=.*\s+of=\/dev\//i;
     if (catastrophic.test(command)) {
       throw new Error('Permission denied: catastrophic host-wiping command pattern detected.');
+    }
+    if (this.mode === 'read-only' && !isSafeReadOnlyShellCommand(command)) {
+      throw new Error('Permission denied (mode=read-only): only safe read-only shell commands are allowed. Surface the suggested command or ask the user to run /permissions workspace-write.');
     }
     const resolved = await this.resolvePath(rawCwd ?? '.', 'read');
     if (!(await fsp.stat(resolved.absPath)).isDirectory()) {

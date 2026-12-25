@@ -95,8 +95,21 @@ export class StepWizard {
 }
 
 export function buildModePicker(currentMode: PermissionMode): SelectPicker<PermissionMode> {
-  const values: [PermissionMode, string][] = [['auto-edit', 'Automatically edit workspace'], ['plan', 'Read-only planning'], ['ask', 'Ask before changes'], ['full-auto', 'Allow all workspace actions']];
-  return new SelectPicker('Permission mode', values.map(([value, description]) => ({ value, label: value, description, active: value === currentMode })));
+  const values: [PermissionMode, string][] = [
+    ['read-only', '只读 · Read Only (仅读取与安全只读命令)'],
+    ['ask', '请求人工审查 · Ask for Approval (每次修改与命令均需确认)'],
+    ['workspace-write', '工作区内修改 · Approve for Me (工作区内自动，越界/高危需确认)'],
+    ['full-access', '完全权限 · Full Access (放开工作区外限制，全部免审)'],
+  ];
+  return new SelectPicker(
+    'Permissions',
+    values.map(([value, description]) => ({
+      value,
+      label: value.padEnd(15),
+      description,
+      active: value === currentMode,
+    })),
+  );
 }
 export function buildEffortPicker(currentEffort?: EffortLevel): SelectPicker<string> {
   const presets = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];

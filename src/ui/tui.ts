@@ -190,15 +190,18 @@ export class AllmindTui {
         return;
       }
       if (kind === 'mode') {
-        this.session.setMode(value as 'plan' | 'auto-edit' | 'ask' | 'full-auto');
+        this.session.setMode(value as 'read-only' | 'ask' | 'workspace-write' | 'full-access');
         return;
       }
       if (kind === 'effort') {
         this.session.setReasoningEffort(parseEffortSetting(value));
         return;
       }
-      if (['plan', 'auto-edit', 'ask', 'full-auto'].includes(value)) this.session.setMode(value as 'plan' | 'auto-edit' | 'ask' | 'full-auto');
-      else this.session.setReasoningEffort(parseEffortSetting(value));
+      if (['read-only', 'ask', 'workspace-write', 'full-access'].includes(value)) {
+        this.session.setMode(value as 'read-only' | 'ask' | 'workspace-write' | 'full-access');
+      } else {
+        this.session.setReasoningEffort(parseEffortSetting(value));
+      }
     } catch (error) { this.renderer.status(String(error)); }
     this.dirty = true;
   }

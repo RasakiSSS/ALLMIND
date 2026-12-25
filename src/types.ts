@@ -8,24 +8,35 @@ import type {
   TraceEvent,
 } from 'flux-mind';
 
-export type PermissionMode = 'plan' | 'auto-edit' | 'ask' | 'full-auto';
+export type PermissionMode = 'read-only' | 'ask' | 'workspace-write' | 'full-access';
+
+export type PermissionModeInput =
+  | PermissionMode
+  | 'plan'
+  | 'ask-for-approval'
+  | 'auto-edit'
+  | 'approve-for-me'
+  | 'full-auto';
 
 export function normalizePermissionMode(raw?: string): PermissionMode {
-  switch (raw?.trim()) {
-    case 'plan':
+  switch (raw?.trim().toLowerCase()) {
     case 'read-only':
-      return 'plan';
+    case 'plan':
+      return 'read-only';
     case 'ask':
+    case 'ask-for-approval':
       return 'ask';
-    case 'workspace-write':
-    case 'full-auto':
-      return 'full-auto';
     case undefined:
     case '':
+    case 'workspace-write':
     case 'auto-edit':
-      return 'auto-edit';
+    case 'approve-for-me':
+      return 'workspace-write';
+    case 'full-access':
+    case 'full-auto':
+      return 'full-access';
     default:
-      throw new Error(`Invalid permission mode "${raw}". Expected plan, auto-edit, ask or full-auto.`);
+      throw new Error(`Invalid permission mode "${raw}". Expected read-only, ask, workspace-write or full-access.`);
   }
 }
 
@@ -242,7 +253,7 @@ interface LaunchOptions {
 
 export interface WorkspacePolicyOptions {
   workspaceRoot?: string;
-  mode?: PermissionMode | 'read-only' | 'workspace-write';
+  mode?: PermissionModeInput;
   allowOutsideWorkspace?: boolean;
   protectEnvFiles?: boolean;
 }

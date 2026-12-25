@@ -20,7 +20,7 @@ export const PROTOCOL_DEFAULTS: Record<ProviderProfile['protocol'], Pick<Provide
 const defaults: AllmindConfig = {
   version: 1,
   defaultProvider: 'openai',
-  defaultMode: 'auto-edit',
+  defaultMode: 'workspace-write',
   defaultModel: undefined,
   defaultReasoningEffort: undefined,
   providers: {

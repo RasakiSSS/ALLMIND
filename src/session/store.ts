@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Blackboard } from 'flux-mind';
 import { resolveHomeDir } from '../config/store.js';
-import type { SessionRecord, SessionSummary } from '../types.js';
+import { normalizePermissionMode, type SessionRecord, type SessionSummary } from '../types.js';
 import { workspaceBucketId } from '../workspace/context.js';
 
 type SessionInit = Pick<SessionRecord, 'workspaceRoot' | 'provider' | 'protocol' | 'model' | 'mode'>
@@ -64,6 +64,7 @@ export class SessionStore {
     if (record.id !== id || record.version !== 1 || path.resolve(record.workspaceRoot) !== path.resolve(root)) {
       throw new Error(`Invalid session: ${id}`);
     }
+    record.mode = normalizePermissionMode(record.mode);
     return record;
   }
 

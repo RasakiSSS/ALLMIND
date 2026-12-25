@@ -58,14 +58,14 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: 'Set reasoning effort (default: off)',
   },
   {
-    name: '/permission',
-    usage: '/permission [plan|auto-edit|ask|full-auto]',
+    name: '/permissions',
+    usage: '/permissions [read-only|ask|workspace-write|full-access]',
     description: 'Show or change permission mode',
   },
   {
     name: '/mode',
-    usage: '/mode [plan|auto-edit|ask|full-auto]',
-    description: 'Set permissions',
+    usage: '/mode [read-only|ask|workspace-write|full-access]',
+    description: 'Alias for /permissions',
   },
   {
     name: '/undo',

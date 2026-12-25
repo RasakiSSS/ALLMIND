@@ -101,7 +101,7 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
         result.prompt = flag;
     }
   }
-  if (result.command === 'exec') result.mode ??= 'full-auto';
+  if (result.command === 'exec') result.mode ??= 'workspace-write';
   return result;
 }
 
@@ -110,7 +110,7 @@ function help(): string {
 
   allmind [prompt] [options]        Interactive TUI or line REPL
   allmind exec <prompt|-> [options] Run once, or read stdin with -
-  allmind -p, --prompt <prompt>     Run once (defaults to full-auto)
+  allmind -p, --prompt <prompt>     Run once (defaults to workspace-write)
 
 Options
   -c, --continue                    Continue the latest workspace session
@@ -120,8 +120,8 @@ Options
   --model <model>                   Override the model
   --base-url <url>                  Override the provider endpoint
   --effort <level>                  off | low | medium | high | xhigh | max | <custom> (default: off)
-  --mode <mode>                     plan | auto-edit | ask | full-auto
-                                    read-only = plan, workspace-write = full-auto
+  --mode <mode>                     read-only | ask | workspace-write | full-access
+                                    (aliases: plan, auto-edit, approve-for-me, full-auto)
   --cwd <dir>                       Set workspace root
   --allow-outside                   Allow file access outside the workspace
   --studio [port]                   Start Flux Studio (default 4399)

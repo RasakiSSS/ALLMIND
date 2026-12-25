@@ -193,12 +193,12 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         if (value) session.setReasoningEffort(parseEffort(value));
         model();
         break;
-      case '/permission':
       case '/permissions':
+      case '/permission':
       case '/mode':
         if (!value && ctx.openPicker) { ctx.openPicker('mode'); break; }
         if (value) session.setMode(normalizePermissionMode(value));
-        show('Mode: ' + session.policy.getMode());
+        show('Permissions: ' + session.policy.getMode());
         break;
       case '/stats':
         if (value === 'live' && ctx.toggleTelemetryDrawer) ctx.toggleTelemetryDrawer();
