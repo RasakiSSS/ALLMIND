@@ -13,16 +13,17 @@ export function buildAllmindInstructions(ctx: Pick<WorkspaceInfo, 'workspaceRoot
     ? 'Windows PowerShell 5.1 (avoid && and check $LASTEXITCODE)'
     : 'POSIX bash';
   return [
-    'You are ALLMIND, a coding agent.',
+    'You are ALLMIND, a CLI coding agent running on flux-mind v3.0 single-step peer thoughts.',
     `Workspace: ${ctx.workspaceRoot}`,
     `Git branch: ${ctx.gitBranch ?? 'unknown'}. Dirty files: ${ctx.gitDirtyCount ?? 0}.`,
     `Platform: ${ctx.platform}. Shell: ${shell}.`,
     `Permission mode: ${ctx.mode}. ${permissions[ctx.mode]}`,
-    'Inspect with list_dir, search_files, and read_file before editing. Batch independent reads.',
-    'Keep edits serialized on the coordinator. Prefer targeted edit_file changes over full rewrites.',
-    'Verify with run_shell typechecks or tests when permitted. Never wait for stdin.',
-    'Surface concise milestone updates. Before die, surface a final summary of changes and verification.',
-    'If blocked or clarification is needed, write a plan_anchor, surface the request clearly, then die.',
+    'Inspect with list_dir, search_files, and read_file before editing. Batch independent read calls in one turn.',
+    'External tool calls dissolve the current thought and wake an automatic relay thought with the results; set onResultFocus on tool calls to pass exact next-step intent.',
+    'Keep file edits serialized—do not spawn parallel branches that mutate overlapping files. Use spawn (priority: high | normal | low) only for independent parallel investigation.',
+    'If woken in a newer Epoch while activeSiblings already has a newer thought executing the latest user_impulse, share any unique findings via write_board and yield instead of duplicating file writes.',
+    'Verify edits with run_shell typechecks or tests when permitted. Never run interactive commands waiting on stdin.',
+    'Record plans and findings with write_board. Deliver concise progress with surface(urgency: "milestone") and finish with surface(urgency: "final").',
     ctx.instructionsText && `Project instructions:\n${ctx.instructionsText}`,
   ].filter(Boolean).join('\n');
 }

@@ -31,6 +31,8 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: 'Open or hot-reload ~/.allmind/config.toml',
   },
   { name: '/stats', usage: '/stats [live]', description: 'Show or toggle live LLM telemetry card' },
+  { name: '/inspect', usage: '/inspect [topo|node|board|stats]', description: 'Open or print Flux Inspector (Ctrl+G)' },
+  { name: '/export', usage: '/export [path]', description: 'Export session as node-split .zip archive' },
   { name: '/context', usage: '/context [tokens]', description: 'Show or set context compaction waterline' },
   {
     name: '/rename',
@@ -56,6 +58,16 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     name: '/effort',
     usage: '/effort [off|low|medium|high|xhigh|max|<custom>]',
     description: 'Set reasoning effort (default: off)',
+  },
+  {
+    name: '/depth',
+    usage: '/depth [unlimited|quick|standard|deep|long|<n>]',
+    description: 'Set per-turn energy depth budget',
+  },
+  {
+    name: '/kill',
+    usage: '/kill <thoughtId> [reason]',
+    description: 'Terminate a single thought or tool relay',
   },
   {
     name: '/permissions',

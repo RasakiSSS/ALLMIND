@@ -1,9 +1,11 @@
 import type {
   BlackboardSerializedState,
+  DepthPreset,
   FiberStreamEvent,
   LLMProtocol,
   LLMProvider,
   ReasoningEffort,
+  SpawnPriority,
   SurfaceOutput,
   TraceEvent,
 } from 'flux-mind';
@@ -40,7 +42,31 @@ export function normalizePermissionMode(raw?: string): PermissionMode {
   }
 }
 
-export type EffortLevel = ReasoningEffort | 'max' | (string & {});
+export type EffortLevel = Exclude<ReasoningEffort, 'off'>;
+
+export type DepthSetting = 'unlimited' | DepthPreset | number;
+
+export function parseDepthSetting(raw?: string | number): DepthSetting | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 10) {
+      throw new Error(`Invalid depth energy "${raw}". Expected >= 10 or unlimited | quick | standard | deep | long.`);
+    }
+    return Math.floor(raw);
+  }
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return undefined;
+  if (clean === 'unlimited' || clean === 'inf' || clean === 'infinity' || clean === 'off') return 'unlimited';
+  if (clean === 'quick' || clean === 'standard' || clean === 'deep' || clean === 'long') return clean;
+  if (/^\d+$/.test(clean)) {
+    const value = Number(clean);
+    if (!Number.isSafeInteger(value) || value < 10) {
+      throw new Error(`Invalid depth energy "${raw}". Minimum energy is 10.`);
+    }
+    return value;
+  }
+  throw new Error(`Invalid depth "${raw}". Expected unlimited, quick (30), standard (100), deep (250), long (400), or an integer >= 10.`);
+}
 
 export function parseEffortSetting(raw?: string): EffortLevel | 'off' | undefined {
   if (raw === undefined || raw.trim() === '') return undefined;
@@ -137,6 +163,7 @@ export interface AllmindConfig {
   version: 1;
   defaultProvider: string;
   defaultMode: PermissionMode;
+  defaultDepth?: DepthSetting;
   defaultModel?: string;
   defaultReasoningEffort?: EffortLevel | 'off';
   probeModel?: string;
@@ -212,6 +239,109 @@ export interface SessionTurnRecord {
   meta?: Record<string, unknown>;
 }
 
+export type InspectorTab = 'topo' | 'node' | 'board' | 'stats';
+
+export interface RecordedNodeStep {
+  step: number;
+  maxSteps: number;
+  timestamp: number;
+  epoch: number;
+  energy?: number;
+  model: string;
+  messageCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  durationMs: number;
+  ttftMs: number | null;
+  reasoning?: string;
+  content?: string;
+  toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+  error?: string;
+}
+
+export interface RecordedNodeToolEvent {
+  timestamp: number;
+  epoch: number;
+  dispatchId?: string;
+  toolName: string;
+  args?: Record<string, unknown>;
+  ok?: boolean;
+  durationMs?: number;
+  outputPreview?: string;
+  dedupMode?: string;
+}
+
+export type RecordedFiberStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_tool'
+  | 'tool_relay'
+  | 'waiting_join'
+  | 'archived'
+  | 'dead'
+  | 'stopped'
+  | 'killed'
+  | 'evicted'
+  | 'error';
+
+export interface RecordedFiberNode {
+  id: string;
+  role?: string;
+  originKind?: 'root' | 'tool_relay' | 'spawn' | 'review' | 'resonance';
+  priority?: SpawnPriority;
+  relayDepth?: number;
+  relayFromThoughtId?: string;
+  onResultFocus?: string;
+  completedRelayTools?: string[];
+  parentId: string | null;
+  forkedFromId?: string;
+  forkReason?: string;
+  rootIntentId?: string;
+  isMainline: boolean;
+  baseEpoch: number;
+  latestEpoch: number;
+  status: RecordedFiberStatus;
+  focusPrompt: string;
+  contextTags: string[];
+  initialEnergy?: number;
+  energy?: number;
+  unlimitedEnergy?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  endSummary?: string;
+  maxSteps: number;
+  stepsExecuted: number;
+  totalInputTokens: number;
+  totalCachedInputTokens: number;
+  totalOutputTokens: number;
+  totalReasoningTokens: number;
+  steps: RecordedNodeStep[];
+  tools: RecordedNodeToolEvent[];
+  boardEntryIds: string[];
+  surfaces: Array<{ timestamp: number; epoch: number; urgency: string; message: string }>;
+  messagesSnapshot?: unknown[];
+}
+
+export interface RecordedBoardEvent {
+  timestamp: number;
+  epoch: number;
+  action: 'write' | 'supersede';
+  entryId: string;
+  entryType?: string;
+  actor?: string;
+  reason?: string;
+  summary: string;
+}
+
+export interface SessionGraphSnapshot {
+  nodes: Record<string, RecordedFiberNode>;
+  nodeOrder: string[];
+  boardEvents: RecordedBoardEvent[];
+}
+
 export interface SessionRecord {
   version: 1;
   id: string;
@@ -225,9 +355,11 @@ export interface SessionRecord {
   model: string;
   reasoningEffort?: EffortLevel;
   mode: PermissionMode;
+  depth?: DepthSetting;
   turns: SessionTurnRecord[];
   blackboard: BlackboardSerializedState;
   telemetry?: SessionTelemetrySnapshot;
+  graph?: SessionGraphSnapshot;
 }
 
 export interface SessionSummary {
@@ -276,6 +408,10 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
   timeoutMs?: number;
   temperature?: number;
   defaultMaxSteps?: number;
+  maxRelayDepth?: number;
+  maxAutoRelays?: number;
+  maxSessionEnergy?: number | null;
+  depth?: DepthSetting;
   maxConcurrency?: number;
   unlimitedEnergy?: boolean;
   initialEnergy?: number;
@@ -287,10 +423,13 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
 }
 
 export interface CliParsedArgs extends LaunchOptions {
-  command: 'repl' | 'exec' | 'help' | 'version';
+  command: 'repl' | 'exec' | 'export' | 'help' | 'version';
   prompt?: string;
+  exportSessionId?: string;
+  outputPath?: string;
   cwd?: string;
   mode?: PermissionMode;
+  depth?: DepthSetting;
   allowOutside?: boolean;
   model?: string;
   baseUrl?: string;

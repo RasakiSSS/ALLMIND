@@ -1,4 +1,4 @@
-import type { EffortLevel, ProviderProfile, PermissionMode, SessionSummary } from '../types.js';
+import type { DepthSetting, EffortLevel, ProviderProfile, PermissionMode, SessionSummary } from '../types.js';
 
 export interface PickerOption<T = string> { value: T; label: string; description?: string; active?: boolean }
 export interface PickerPromptStep { key: string; label: string; placeholder?: string; defaultValue?: string; choices?: PickerOption<string>[] }
@@ -128,6 +128,36 @@ export function buildEffortPicker(currentEffort?: EffortLevel): SelectPicker<str
     description: '\u81ea\u5b9a\u4e49\u586b\u5199\u601d\u8003\u7b49\u7ea7',
   });
   return new SelectPicker('Reasoning effort', options);
+}
+export function buildDepthPicker(currentDepth?: DepthSetting): SelectPicker<string> {
+  const active = currentDepth === undefined ? 'unlimited' : String(currentDepth);
+  const presets: Array<[string, string]> = [
+    ['unlimited', '不限 · Unlimited (默认，按 maxRelayDepth=128 限深)'],
+    ['quick', '快速 · Quick (30 能量)'],
+    ['standard', '标准 · Standard (100 能量)'],
+    ['deep', '深度 · Deep (250 能量)'],
+    ['long', '长任务 · Long (400 能量)'],
+  ];
+  const options: PickerOption<string>[] = presets.map(([value, description]) => ({
+    value,
+    label: value.padEnd(10),
+    description,
+    active: value === active,
+  }));
+  if (typeof currentDepth === 'number') {
+    options.push({
+      value: String(currentDepth),
+      label: `${currentDepth} (custom)`,
+      description: '当前自定义单轮能量预算',
+      active: true,
+    });
+  }
+  options.push({
+    value: '__custom_depth__',
+    label: 'Custom energy...',
+    description: '自定义输入单轮能量整数 (>= 10)',
+  });
+  return new SelectPicker('Depth budget', options);
 }
 export function buildProviderPicker(profiles: ProviderProfile[], activeName: string): SelectPicker<string> {
   return new SelectPicker('Provider', [...profiles.map(profile => ({ value: profile.name, label: profile.name, description: `${profile.protocol} · ${profile.defaultModel}`, active: profile.name === activeName })),

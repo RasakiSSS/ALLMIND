@@ -10,6 +10,7 @@ dist/
 
 # Runtime traces & worker scratch files
 trace*.jsonl
+allmind-session-*.zip
 .codex-*
 
 # Logs & OS artifacts

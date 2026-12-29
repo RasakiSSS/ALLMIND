@@ -1,10 +1,11 @@
 import { createFluxServer } from 'flux-mind';
 import type { FluxServerHandle, LLMProtocol } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
-import { normalizePermissionMode, parseEffortSetting, type EffortLevel } from '../types.js';
+import { normalizePermissionMode, parseDepthSetting, parseEffortSetting, type EffortLevel, type InspectorTab } from '../types.js';
 import { formatCompactTokens } from '../telemetry/format.js';
 import { SLASH_COMMANDS } from './completer.js';
 import { formatDiffCard, paint, plain } from './diff-view.js';
+import { FluxInspectorState, formatDepthShort, renderInspectorDrawer } from './inspector.js';
 import type { TerminalRenderer } from './terminal.js';
 import { formatTelemetryCard } from '../telemetry/format.js';
 import { spawn } from 'node:child_process';
@@ -43,7 +44,7 @@ export class Studio {
 
   async start(session: AllmindSession, port = 4399): Promise<number> {
     if (!this.server) {
-      const server = createFluxServer({ port });
+      const server = createFluxServer({ port, traceFilePath: null, quiet: true });
       await server.start();
       this.server = server;
       this.attach(session);
@@ -67,8 +68,33 @@ export interface CommandContext {
   renderer: TerminalRenderer;
   studio: Studio;
   exit: () => void;
-  openPicker?: (kind: 'mode' | 'effort' | 'provider' | 'model' | 'resume') => void;
+  openPicker?: (kind: 'mode' | 'effort' | 'depth' | 'provider' | 'model' | 'resume') => void;
+  openInspector?: (tab?: InspectorTab) => void;
   toggleTelemetryDrawer?: () => boolean;
+}
+
+function parseInspectorTab(raw?: string): InspectorTab | undefined {
+  switch (raw?.trim().toLowerCase()) {
+    case '1':
+    case 'topo':
+    case 'topology':
+      return 'topo';
+    case '2':
+    case 'node':
+    case 'nodes':
+      return 'node';
+    case '3':
+    case 'board':
+    case 'blackboard':
+      return 'board';
+    case '4':
+    case 'stats':
+    case 'telemetry':
+    case 'energy':
+      return 'stats';
+    default:
+      return undefined;
+  }
 }
 
 export function warnMissingKey({ session, renderer }: CommandContext): boolean {
@@ -193,6 +219,24 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         if (value) session.setReasoningEffort(parseEffort(value));
         model();
         break;
+      case '/depth': {
+        if (!value && ctx.openPicker) { ctx.openPicker('depth'); break; }
+        if (value) {
+          session.setDepth(parseDepthSetting(value)!);
+          studio.attach(session);
+        }
+        show('Depth: ' + formatDepthShort(session.getDepth()));
+        break;
+      }
+      case '/kill': {
+        const thoughtId = args[0];
+        if (!thoughtId) throw new Error('Usage: /kill <thoughtId> [reason]');
+        const reason = args.slice(1).join(' ') || 'cli_kill';
+        const outcome = session.killThought(thoughtId, reason);
+        if (!outcome.ok) throw new Error(outcome.error ?? `Failed to kill ${thoughtId}`);
+        show(`Killed ${thoughtId} (${outcome.status}).`);
+        break;
+      }
       case '/permissions':
       case '/permission':
       case '/mode':
@@ -201,9 +245,37 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         show('Permissions: ' + session.policy.getMode());
         break;
       case '/stats':
-        if (value === 'live' && ctx.toggleTelemetryDrawer) ctx.toggleTelemetryDrawer();
+        if (value === 'live' && ctx.openInspector) ctx.openInspector('stats');
+        else if (value === 'live' && ctx.toggleTelemetryDrawer) ctx.toggleTelemetryDrawer();
         else show(formatTelemetryCard(session.getTelemetry(), process.stdout.columns ?? 72, renderer.useColor));
         break;
+      case '/inspect': {
+        const parsedTab = value ? parseInspectorTab(args[0]) : undefined;
+        if (value && !parsedTab) throw new Error('Usage: /inspect [topo|node|board|stats]');
+        if (ctx.openInspector) {
+          ctx.openInspector(parsedTab);
+          break;
+        }
+        const state = new FluxInspectorState();
+        state.openTab(parsedTab ?? 'topo');
+        const rendered = renderInspectorDrawer({
+          state,
+          snapshot: session.getEngineSnapshot(),
+          graph: session.getGraphSnapshot(),
+          telemetry: session.getTelemetry(),
+          depth: session.getDepth(),
+          width: Math.max(60, (process.stdout.columns ?? 84) - 2),
+          maxRows: 16,
+          useColor: renderer.useColor,
+        });
+        renderer.status(rendered.text);
+        break;
+      }
+      case '/export': {
+        const exported = await session.exportSession(value || undefined);
+        show(`Exported session (${exported.nodeCount} nodes, ${(exported.byteLength / 1024).toFixed(1)} KB) -> ${exported.zipPath}`);
+        break;
+      }
       case '/context': {
         if (value) {
           const match = /^([\d.]+)(k|m)?$/i.exec(value.trim());
@@ -246,9 +318,34 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         for (const diff of diffs) renderer.status(formatDiffCard(diff, renderer.useColor));
         break;
       }
-      case '/board':
-        show(JSON.stringify(session.engine.exportBlackboard().entries, null, 2));
+      case '/board': {
+        if (args[0] === 'json') {
+          show(JSON.stringify(session.engine.exportBlackboard().entries, null, 2));
+        } else if (args[0] === 'supersede') {
+          const entryId = args[1];
+          if (!entryId) throw new Error('Usage: /board supersede <entryId> [reason]');
+          const reason = args.slice(2).join(' ') || 'manual_command_surgery';
+          const outcome = session.supersedeBlackboardEntry(entryId, reason);
+          if (!outcome.ok) throw new Error(outcome.error ?? `Failed to supersede ${entryId}`);
+          show(`Superseded blackboard entry ${entryId} (${reason}).`);
+        } else if (!value && ctx.openInspector) {
+          ctx.openInspector('board');
+        } else {
+          const state = new FluxInspectorState();
+          state.openTab('board');
+          const rendered = renderInspectorDrawer({
+            state,
+            snapshot: session.getEngineSnapshot(),
+            graph: session.getGraphSnapshot(),
+            telemetry: session.getTelemetry(),
+            width: Math.max(60, (process.stdout.columns ?? 84) - 2),
+            maxRows: 16,
+            useColor: renderer.useColor,
+          });
+          renderer.status(rendered.text);
+        }
         break;
+      }
       case '/status':
         model();
         show(`Session ${session.getSessionRecord().id} · ${session.policy.getMode()}`);

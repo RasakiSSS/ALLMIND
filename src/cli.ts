@@ -5,7 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { loadDotEnv } from 'flux-mind';
 import { createAllmindSession } from './agent.js';
 import type { AllmindSession } from './agent.js';
-import { normalizePermissionMode, type CliParsedArgs } from './types.js';
+import { exportSessionZip } from './session/export.js';
+import { SessionStore } from './session/store.js';
+import { normalizePermissionMode, parseDepthSetting, type CliParsedArgs } from './types.js';
+import { WorkspaceContext } from './workspace/context.js';
 import {
   commandHelp,
   handleSlashCommand,
@@ -23,6 +26,9 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
   let index = 0;
   if (argv[0] === 'exec') {
     result.command = 'exec';
+    index++;
+  } else if (argv[0] === 'export') {
+    result.command = 'export';
     index++;
   }
   for (; index < argv.length; index++) {
@@ -62,8 +68,15 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       case '--mode':
         result.mode = normalizePermissionMode(take());
         break;
+      case '--depth':
+        result.depth = parseDepthSetting(take());
+        break;
       case '--cwd':
         result.cwd = take();
+        break;
+      case '-o':
+      case '--output':
+        result.outputPath = take();
         break;
       case '--allow-outside':
         result.allowOutside = true;
@@ -97,6 +110,11 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
         return { ...result, command: 'version' };
       default:
         if (flag.startsWith('-') && flag !== '-') throw new Error(`Unknown option: ${flag}`);
+        if (result.command === 'export') {
+          if (result.exportSessionId !== undefined) throw new Error(`Unexpected argument: ${flag}`);
+          result.exportSessionId = flag;
+          break;
+        }
         if (result.prompt !== undefined) throw new Error(`Unexpected argument: ${flag}`);
         result.prompt = flag;
     }
@@ -106,15 +124,17 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
 }
 
 function help(): string {
-  return `ALLMIND v0.3.0 · powered by flux-mind v2.1.0
+  return `ALLMIND v0.4.0 · powered by flux-mind v3.0.0
 
   allmind [prompt] [options]        Interactive TUI or line REPL
   allmind exec <prompt|-> [options] Run once, or read stdin with -
+  allmind export [id] [-o file.zip] Export a session as a node-split .zip archive
   allmind -p, --prompt <prompt>     Run once (defaults to workspace-write)
 
 Options
   -c, --continue                    Continue the latest workspace session
   -r, --resume [id]                 Resume by ID, unique prefix or latest
+  -o, --output <path>               Output .zip path for allmind export
   --provider <name>                 Select a configured provider
   --protocol <protocol>             openai-chat | openai-responses | anthropic | gemini
   --model <model>                   Override the model
@@ -122,6 +142,7 @@ Options
   --effort <level>                  off | low | medium | high | xhigh | max | <custom> (default: off)
   --mode <mode>                     read-only | ask | workspace-write | full-access
                                     (aliases: plan, auto-edit, approve-for-me, full-auto)
+  --depth <level>                   unlimited | quick (30) | standard (100) | deep (250) | long (400) | <n>
   --cwd <dir>                       Set workspace root
   --allow-outside                   Allow file access outside the workspace
   --studio [port]                   Start Flux Studio (default 4399)
@@ -174,7 +195,25 @@ async function lineRepl(session: AllmindSession, renderer: TerminalRenderer, stu
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.command === 'help' || args.command === 'version') {
-    console.log(args.command === 'help' ? help() : '0.3.0');
+    console.log(args.command === 'help' ? help() : '0.4.0');
+    return;
+  }
+  if (args.command === 'export') {
+    const workspace = new WorkspaceContext({ workspaceRoot: args.cwd });
+    const store = new SessionStore();
+    const record = args.exportSessionId
+      ? store.loadSession(workspace.workspaceRoot, args.exportSessionId)
+      : store.loadLatestSession(workspace.workspaceRoot);
+    if (!record) {
+      throw new Error(args.exportSessionId
+        ? `Session not found: ${args.exportSessionId}`
+        : `No saved sessions found for workspace: ${workspace.workspaceRoot}`);
+    }
+    const exported = await exportSessionZip(record, {
+      outputPath: args.outputPath,
+      defaultDir: process.cwd(),
+    });
+    console.log(`Exported session ${record.id} (${exported.nodeCount} nodes, ${(exported.byteLength / 1024).toFixed(1)} KB) -> ${exported.zipPath}`);
     return;
   }
   loadDotEnv();
@@ -188,6 +227,7 @@ async function main(): Promise<void> {
   const session = await createAllmindSession({
     workspaceRoot: args.cwd,
     mode: args.mode,
+    depth: args.depth,
     allowOutsideWorkspace: args.allowOutside,
     continueLatest: args.continueLatest,
     resumeSessionId: args.resumeSessionId,

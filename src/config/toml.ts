@@ -1,10 +1,11 @@
 import type { AllmindConfig, ProviderProfile } from '../types.js';
-import { parseEffortSetting } from '../types.js';
+import { parseDepthSetting, parseEffortSetting } from '../types.js';
 
 const forbiddenNames = new Set(['__proto__', 'constructor', 'prototype']);
 const aliases: Record<string, string> = {
   default_provider: 'defaultProvider',
   default_mode: 'defaultMode',
+  default_depth: 'defaultDepth',
   default_model: 'defaultModel',
   default_reasoning_effort: 'defaultReasoningEffort',
   probe_model: 'probeModel',
@@ -124,6 +125,7 @@ export function parseConfigToml(content: string): Partial<AllmindConfig> {
       if (key === 'version') result.version = Number(parsed) as 1;
       else if (key === 'defaultProvider') result.defaultProvider = String(parsed);
       else if (key === 'defaultMode') result.defaultMode = String(parsed) as AllmindConfig['defaultMode'];
+      else if (key === 'defaultDepth') result.defaultDepth = parseDepthSetting(typeof parsed === 'number' ? parsed : String(parsed));
       else if (key === 'defaultModel') result.defaultModel = String(parsed);
       else if (key === 'defaultReasoningEffort') result.defaultReasoningEffort = parseEffortSetting(String(parsed));
       else if (key === 'probeModel') result.probeModel = String(parsed);
@@ -153,6 +155,7 @@ export function serializeConfigToml(config: AllmindConfig): string {
     '# Set api_key directly, or set api_key_env to the name of an environment variable.',
     '# Supported protocols are openai-responses, openai-chat, anthropic, and gemini.',
     '# default_mode = "workspace-write" # read-only | ask | workspace-write | full-access',
+    '# default_depth = "unlimited" # unlimited | quick (30) | standard (100) | deep (250) | long (400) | <energy>',
     '# default_model = "gpt-5-codex"',
     '# default_reasoning_effort = "off" # off | low | medium | high | xhigh | max',
     '# models = [...] # Leave empty or omit to auto-fetch from the provider API.',
@@ -161,6 +164,9 @@ export function serializeConfigToml(config: AllmindConfig): string {
     `default_provider = ${quote(config.defaultProvider)}`,
     `default_mode = ${quote(config.defaultMode)}`,
   ];
+  if (config.defaultDepth !== undefined && config.defaultDepth !== 'unlimited') {
+    lines.push(`default_depth = ${typeof config.defaultDepth === 'number' ? config.defaultDepth : quote(config.defaultDepth)}`);
+  }
   if (config.probeModel) lines.push(`probe_model = ${quote(config.probeModel)}`);
   if (config.defaultModel) lines.push(`default_model = ${quote(config.defaultModel)}`);
   if (config.defaultReasoningEffort !== undefined) {

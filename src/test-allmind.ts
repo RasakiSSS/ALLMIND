@@ -28,7 +28,9 @@ import { TelemetryTracker } from './telemetry/tracker.js';
 import { extractUsageFromPayload } from './telemetry/fetch-tap.js';
 import { formatTelemetryCard, formatTelemetryStrip } from './telemetry/format.js';
 import { formatLogoBanner, renderMarkdown } from './ui/markdown.js';
-import { buildEffortPicker, buildModePicker, SelectPicker, StepWizard } from './ui/picker.js';
+import { buildDepthPicker, buildEffortPicker, buildModePicker, SelectPicker, StepWizard } from './ui/picker.js';
+import { FluxInspectorState, formatEnginePulseStrip, renderInspectorDrawer } from './ui/inspector.js';
+import { readZipArchive } from './utils/zip.js';
 
 let passed = 0;
 async function check(name: string, test: () => Promise<void> | void): Promise<void> {
@@ -151,7 +153,7 @@ try {
   await check('Session follow-up injects after quiescence', async () => {
     const provider: LLMProvider = {
       name: 'offline-idle',
-      async inferStep() { return { content: '', toolCalls: [tool('die', {})] }; },
+      async inferStep() { return { content: '', toolCalls: [] }; },
     };
     const session = await createAllmindSession({ homeDir: temp, workspaceRoot: root, provider });
     try {
@@ -173,11 +175,18 @@ try {
       if (step === 1) return { content: '', toolCalls: [tool('read_file', { path: 'note.txt' })] };
       if (step === 2) return { content: '', toolCalls: [tool('edit_file', { path: 'note.txt', oldText: 'version=1', newText: 'version=2' })] };
       if (step === 3) return { content: '', toolCalls: [tool('read_file', { path: 'note.txt' })] };
-      const latest = [...input.messages].reverse().find((message) => message.role === 'tool');
-      assert.ok(latest?.role === 'tool');
-      assert.match(latest.content, /version=2/);
-      assert.doesNotMatch(latest.content, /version=1/);
-      return { content: '', toolCalls: [tool('surface', { message: 'fresh-read-ok', urgency: 'final' }), tool('die', {})] };
+      const userMessage = input.messages.find((message) => message.role === 'user');
+      assert.ok(userMessage && typeof userMessage.content === 'string');
+      const payload = JSON.parse(userMessage.content) as {
+        blackboard: Array<{ id: string; type: string; content: string }>;
+        incomingRelay?: { completedTools: Array<{ boardEntryId: string }> };
+      };
+      const pinnedId = payload.incomingRelay?.completedTools[0]?.boardEntryId;
+      const latestResult = payload.blackboard.find(entry => entry.id === pinnedId);
+      assert.ok(latestResult, 'Expected pinned tool_result in relay thought blackboard slice');
+      assert.match(latestResult.content, /version=2/);
+      assert.doesNotMatch(latestResult.content, /version=1/);
+      return { content: '', toolCalls: [tool('surface', { message: 'fresh-read-ok', urgency: 'final' })] };
     });
     const surfaces: string[] = [];
     const session = await createAllmindSession({ homeDir: temp, workspaceRoot: root, provider, onSurface: (surface) => surfaces.push(surface.message) });
@@ -209,7 +218,7 @@ try {
         await gate;
         return { content: '', toolCalls: [tool('write_file', { path: 'stale.txt', content: 'should-not-exist' })] };
       }
-      return { content: '', toolCalls: [tool('die', {})] };
+      return { content: '', toolCalls: [] };
     });
     const session = await createAllmindSession({ homeDir: temp, workspaceRoot: root, provider, onTrace: (event) => traces.push(event.type) });
     try {
@@ -226,7 +235,7 @@ try {
   });
 
   const options = { workspaceRoot: root, homeDir: temp };
-  const offline = scriptedProvider(async () => ({ content: '', toolCalls: [tool('die', {})] }));
+  const offline = scriptedProvider(async () => ({ content: '', toolCalls: [] }));
 
   await check('Mode defaults, aliases and strict command classification', () => {
     assert.equal(normalizePermissionMode(), 'workspace-write');
@@ -538,7 +547,7 @@ stream = true
       }
       return {
         content: '',
-        toolCalls: [tool('surface', { message: 'streamed answer', urgency: 'final' }), tool('die', {})],
+        toolCalls: [tool('surface', { message: 'streamed answer', urgency: 'final' })],
       };
     });
     const session = await createAllmindSession({
@@ -631,7 +640,11 @@ stream = true
     assert.deepEqual(completeSlashCommand('/pe').map(spec => spec.name), ['/permissions']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
-    assert.equal(completeSlashCommand('/').length, 23);
+    assert.equal(completeSlashCommand('/').length, 27);
+    assert.deepEqual(completeSlashCommand('/de').map(spec => spec.name), ['/depth']);
+    assert.deepEqual(completeSlashCommand('/ki').map(spec => spec.name), ['/kill']);
+    assert.deepEqual(completeSlashCommand('/in').map(spec => spec.name), ['/inspect']);
+    assert.deepEqual(completeSlashCommand('/ex').map(spec => spec.name), ['/export', '/exit']);
     assert.equal(extractAtMentionToken('mail user@example.org'), null);
     assert.deepEqual(extractAtMentionToken('@'), { start: 0, end: 1, query: '' });
     const input = 'see @src/fi now';
@@ -727,7 +740,17 @@ stream = true
       controller.abort();
       await assert.rejects(pending, /abort/i);
       assert.match(transcript, /Approve run_shell/);
-      assert.match(transcript, /ALLMIND v0.3.0/);
+      assert.match(transcript, /ALLMIND v0.4.0/);
+      tui.composer.clear(); // Clear '/workspace ' from composer
+      input.write('\x07'); // Ctrl+G opens Flux Inspector
+      assert.equal(tui.inspector.open, true);
+      assert.equal(tui.inspector.tab, 'topo');
+      input.write('\x1b[C'); // Right arrow -> node tab
+      assert.equal(tui.inspector.tab, 'node');
+      input.write('\x14'); // Ctrl+T -> stats tab
+      assert.equal(tui.inspector.tab, 'stats');
+      input.write('\x14'); // Ctrl+T again -> closes drawer
+      assert.equal(tui.inspector.open, false);
     } finally {
       tui.exit();
       await running;
@@ -743,6 +766,10 @@ stream = true
     assert.equal(extractUsageFromPayload({ response: { usage: { input_tokens: 80, input_tokens_details: { cached_tokens: 70 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 4 } } } })?.reasoningTokens, 4);
     const start = extractUsageFromPayload({ type: 'message_start', message: { usage: { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 2 } } });
     assert.equal(extractUsageFromPayload({ type: 'message_delta', usage: { output_tokens: 8 } }, start ?? undefined)?.inputTokens, 102);
+    const deltaWithZeroInput = extractUsageFromPayload({ type: 'message_delta', usage: { input_tokens: 0, output_tokens: 25 } }, start ?? undefined);
+    assert.equal(deltaWithZeroInput?.inputTokens, 102);
+    assert.equal(deltaWithZeroInput?.cachedInputTokens, 90);
+    assert.equal(deltaWithZeroInput?.outputTokens, 25);
     assert.equal(extractUsageFromPayload({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 80, thoughtsTokenCount: 5, candidatesTokenCount: 15 } })?.outputTokens, 20);
     const tracker = new TelemetryTracker({ contextWindowTokens: 512_000 });
     tracker.startTurn();
@@ -809,6 +836,15 @@ stream = true
     assert.equal(parseCliArgs(['--help']).command, 'help');
     assert.equal(parseCliArgs(['--version']).command, 'version');
     assert.equal(parseCliArgs(['--effort', 'off']).effort, 'off');
+    assert.equal(parseCliArgs(['--depth', 'standard']).depth, 'standard');
+    assert.equal(parseCliArgs(['--depth', '150']).depth, 150);
+    assert.equal(parseCliArgs(['--depth', 'unlimited']).depth, 'unlimited');
+    assert.throws(() => parseCliArgs(['--depth', '5']));
+    const exp = parseCliArgs(['export', 'sess-1', '-o', 'out.zip', '--cwd', 'x']);
+    assert.equal(exp.command, 'export');
+    assert.equal(exp.exportSessionId, 'sess-1');
+    assert.equal(exp.outputPath, 'out.zip');
+    assert.equal(exp.cwd, 'x');
   });
 
   await check('Codex-style off-default reasoning_effort and empty-config auto model discovery', async () => {
@@ -997,6 +1033,179 @@ stream = true
       assert.equal(s2.policy.getMode(), 'ask');
     } finally {
       s2.dispose();
+    }
+  });
+
+  await check('Flux Inspector 4-tab drawer, manual blackboard surgery, /depth, /kill, and per-node .jsonl ZIP session export', async () => {
+    const exportHome = path.join(temp, 'inspector-export');
+    const multiNodeProvider = scriptedProvider(async (input) => {
+      if (input.packet.parentId === null) {
+        return {
+          content: 'Spawning worker and listing workspace.',
+          toolCalls: [
+            tool('write_board', { entryType: 'fact', content: 'Initial workspace architecture note', tags: ['arch'] }),
+            tool('spawn', { focusPrompt: 'Inspect workspace files in child thought', role: 'probe', priority: 'low' }),
+            tool('list_dir', { path: '.', onResultFocus: 'Summarize directory listing' }),
+          ],
+        };
+      }
+      if (input.packet.role === 'probe') {
+        return {
+          content: '',
+          toolCalls: [
+            tool('write_board', { entryType: 'fact', content: 'Child probe verified src directory', tags: ['probe'] }),
+          ],
+        };
+      }
+      if (input.packet.incomingRelay) {
+        return {
+          content: '',
+          toolCalls: [
+            tool('surface', { message: 'Multi-node v3 inspection complete.', urgency: 'final' }),
+          ],
+        };
+      }
+      return { content: '', toolCalls: [] };
+    });
+
+    const session = await createAllmindSession({
+      homeDir: exportHome,
+      workspaceRoot: root,
+      provider: multiNodeProvider,
+    });
+    try {
+      await session.submit('Analyze project topology');
+      await session.engine.waitForQuiescence(5000);
+
+      const graph = session.getGraphSnapshot();
+      assert.ok(graph.nodeOrder.length >= 3, `Expected >=3 v3 thought nodes (root, probe, relay), got ${graph.nodeOrder.length}`);
+      const nodes = graph.nodeOrder.map(id => graph.nodes[id]!);
+      const rootNode = nodes.find(n => n.originKind === 'root');
+      const probeNode = nodes.find(n => n.role === 'probe');
+      const relayNode = nodes.find(n => n.originKind === 'tool_relay');
+      assert.ok(rootNode, 'Expected root thought node');
+      assert.ok(probeNode && probeNode.priority === 'low', 'Expected low-priority spawned probe node');
+      assert.ok(relayNode && relayNode.relayFromThoughtId === rootNode.id, 'Expected async tool_relay successor node');
+      assert.ok(rootNode.tools.some(t => t.toolName === 'list_dir'));
+
+      const snapshot = session.getEngineSnapshot();
+      const pulse = formatEnginePulseStrip(snapshot, graph, session.getDepth());
+      assert.match(pulse, /Nodes 0\/\d+/);
+      assert.match(pulse, /Board \d+/);
+
+      const inspector = new FluxInspectorState();
+      for (const tab of ['topo', 'node', 'board', 'stats'] as const) {
+        inspector.openTab(tab);
+        const rendered = renderInspectorDrawer({
+          state: inspector,
+          snapshot,
+          graph,
+          telemetry: session.getTelemetry(),
+          depth: session.getDepth(),
+          width: 90,
+          maxRows: 12,
+          useColor: false,
+        });
+        const lines = rendered.text.split('\n');
+        assert.ok(lines.length <= 12, `Tab ${tab} exceeded maxRows: ${lines.length}`);
+        if (tab === 'topo') {
+          assert.ok(rendered.text.includes(rootNode.id));
+          assert.match(rendered.text, /│\s+└─ /);
+        }
+        if (tab === 'node') assert.match(rendered.text, /Node /);
+        if (tab === 'board') {
+          assert.ok(rendered.selectedBoardEntryId);
+          assert.match(rendered.text, /Blackboard/);
+        }
+        if (tab === 'stats') assert.match(rendered.text, /能量账本/);
+      }
+
+      // Manual blackboard surgery via /board supersede
+      const factEntry = snapshot.blackboard.activeEntries.find(e => e.type === 'fact');
+      assert.ok(factEntry, 'Expected active fact entry on blackboard');
+      const out = new PassThrough();
+      const ctx = { session, renderer: new TerminalRenderer(out, out, false, false, false), studio: new Studio(), exit() {} };
+      await handleSlashCommand(`/board supersede ${factEntry.id} stale_note`, ctx);
+      assert.ok(session.getEngineSnapshot().blackboard.supersededIds.includes(factEntry.id));
+
+      // Export session as zero-dependency per-node .jsonl ZIP archive via /export
+      const zipTarget = path.join(temp, 'exported-session.zip');
+      await handleSlashCommand(`/export ${zipTarget}`, ctx);
+      const zipBytes = await fs.readFile(zipTarget);
+      const entries = readZipArchive(zipBytes);
+      assert.ok(entries.has('manifest.json'));
+      assert.ok(entries.has('main.jsonl'));
+      assert.ok(entries.has('blackboard.jsonl'));
+
+      const manifest = JSON.parse(entries.get('manifest.json')!.toString('utf8'));
+      assert.equal(manifest.format, 'allmind-session-archive');
+      assert.equal(manifest.topology.totalNodes, graph.nodeOrder.length);
+      assert.ok(manifest.topology.nodes.some((n: { originKind?: string }) => n.originKind === 'tool_relay'));
+
+      const mainLines = entries.get('main.jsonl')!.toString('utf8').trim().split('\n').map(l => JSON.parse(l));
+      assert.equal(mainLines[0].type, 'session_header');
+      assert.ok(mainLines.some((l: { type: string }) => l.type === 'user'));
+      assert.ok(mainLines.some((l: { type: string }) => l.type === 'surface'));
+
+      const boardLines = entries.get('blackboard.jsonl')!.toString('utf8').trim().split('\n').map(l => JSON.parse(l));
+      assert.ok(boardLines.some((l: { type: string; action?: string }) => l.type === 'board_event' && l.action === 'supersede'));
+      assert.ok(boardLines.some((l: { type: string; id?: string; superseded?: boolean }) => l.type === 'board_entry' && l.id === factEntry.id && l.superseded === true));
+
+      for (const nodeRef of manifest.topology.nodes as Array<{ id: string; file: string }>) {
+        assert.ok(entries.has(nodeRef.file), `Missing node file ${nodeRef.file} in ZIP`);
+        const nodeLines = entries.get(nodeRef.file)!.toString('utf8').trim().split('\n').map(l => JSON.parse(l));
+        assert.equal(nodeLines[0].type, 'node_meta');
+        assert.equal(nodeLines[0].id, nodeRef.id);
+        assert.ok(nodeLines.some((l: { type: string }) => l.type === 'step'));
+        assert.ok(nodeLines.some((l: { type: string }) => l.type === 'transcript'));
+      }
+
+      // /depth finite per-turn budget + picker + finite EnergyLedger rendering
+      const depthPicker = buildDepthPicker('standard');
+      assert.equal(depthPicker.current()?.value, 'standard');
+      await handleSlashCommand('/depth standard', ctx);
+      assert.equal(session.getDepth(), 'standard');
+      inspector.openTab('stats');
+      const finiteCard = renderInspectorDrawer({
+        state: inspector,
+        snapshot: session.getEngineSnapshot(),
+        graph: session.getGraphSnapshot(),
+        telemetry: session.getTelemetry(),
+        depth: session.getDepth(),
+        width: 96,
+        maxRows: 12,
+        useColor: false,
+      });
+      assert.match(finiteCard.text, /单轮预算 standard\(100\)/);
+    } finally {
+      session.dispose();
+    }
+
+    // Verify /kill terminates an in-flight thought cleanly via engine.killThought
+    let releaseBlocked!: () => void;
+    let enteredBlocked!: () => void;
+    const blockedGate = new Promise<void>(resolve => { releaseBlocked = resolve; });
+    const blockedEntered = new Promise<void>(resolve => { enteredBlocked = resolve; });
+    let blockedThoughtId = '';
+    const killProvider = scriptedProvider(async (input) => {
+      blockedThoughtId = input.packet.id;
+      enteredBlocked();
+      await blockedGate;
+      return { content: 'never', toolCalls: [] };
+    });
+    const killSession = await createAllmindSession({ homeDir: exportHome, workspaceRoot: root, provider: killProvider });
+    try {
+      assert.equal(killSession.getDepth(), 'standard'); // Persisted from previous session!
+      await killSession.submit('hang until killed');
+      await blockedEntered;
+      const out = new PassThrough();
+      const ctx = { session: killSession, renderer: new TerminalRenderer(out, out, false, false, false), studio: new Studio(), exit() {} };
+      await handleSlashCommand(`/kill ${blockedThoughtId} test_cancel`, ctx);
+      releaseBlocked();
+      await killSession.engine.waitForQuiescence(5000);
+      assert.equal(killSession.getGraphSnapshot().nodes[blockedThoughtId]?.status, 'killed');
+    } finally {
+      killSession.dispose();
     }
   });
   console.log(`\n${passed} tests passed.`);

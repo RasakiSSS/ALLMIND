@@ -15,6 +15,46 @@ function record(value: unknown): Record<string, any> | undefined {
 
 export function extractUsageFromPayload(json: Record<string, unknown>, acc?: Usage): Usage | null {
   const usage = record(json.usage);
+  if (json.type === 'message_start') {
+    const u = record(record(json.message)?.usage);
+    if (!u) return null;
+    const raw = number(u.input_tokens) ?? 0;
+    const read = number(u.cache_read_input_tokens) ?? 0;
+    const create = number(u.cache_creation_input_tokens) ?? 0;
+    return {
+      inputTokens: raw + read + create,
+      cachedInputTokens: read,
+      outputTokens: acc?.outputTokens ?? 0,
+      authoritative: true,
+    };
+  }
+  if (json.type === 'message_delta' && usage) {
+    const raw = number(usage.input_tokens);
+    const read = number(usage.cache_read_input_tokens);
+    const create = number(usage.cache_creation_input_tokens);
+    const deltaInput = raw !== undefined || read !== undefined || create !== undefined
+      ? (raw ?? 0) + (read ?? 0) + (create ?? 0)
+      : undefined;
+    const prevInput = acc?.inputTokens ?? 0;
+    const prevCached = acc?.cachedInputTokens ?? 0;
+    return {
+      ...(acc ?? {}),
+      inputTokens: deltaInput !== undefined && deltaInput > prevInput ? deltaInput : prevInput,
+      cachedInputTokens: read !== undefined && read > prevCached ? read : prevCached,
+      outputTokens: number(usage.output_tokens) ?? acc?.outputTokens ?? 0,
+      authoritative: true,
+    };
+  }
+  if (json.type === 'message' && usage) {
+    const read = number(usage.cache_read_input_tokens) ?? 0;
+    const create = number(usage.cache_creation_input_tokens) ?? 0;
+    return {
+      inputTokens: (number(usage.input_tokens) ?? 0) + read + create,
+      cachedInputTokens: read,
+      outputTokens: number(usage.output_tokens) ?? 0,
+      authoritative: true,
+    };
+  }
   const responseUsage = record(record(json.response)?.usage);
   const openai = responseUsage ?? usage;
   if (openai && (number(openai.prompt_tokens) !== undefined || number(openai.input_tokens) !== undefined)) {
@@ -29,24 +69,6 @@ export function extractUsageFromPayload(json: Record<string, unknown>, acc?: Usa
         ?? number(record(openai.output_tokens_details)?.reasoning_tokens),
       authoritative: true,
     };
-  }
-  if (json.type === 'message_start') {
-    const u = record(record(json.message)?.usage);
-    if (!u) return null;
-    const raw = number(u.input_tokens) ?? 0;
-    const read = number(u.cache_read_input_tokens) ?? 0;
-    const create = number(u.cache_creation_input_tokens) ?? 0;
-    return { inputTokens: raw + read + create, cachedInputTokens: read,
-      outputTokens: acc?.outputTokens ?? 0, authoritative: true };
-  }
-  if (json.type === 'message_delta' && usage) {
-    return { ...(acc ?? {}), outputTokens: number(usage.output_tokens) ?? acc?.outputTokens ?? 0, authoritative: true };
-  }
-  if (json.type === 'message' && usage) {
-    const read = number(usage.cache_read_input_tokens) ?? 0;
-    const create = number(usage.cache_creation_input_tokens) ?? 0;
-    return { inputTokens: (number(usage.input_tokens) ?? 0) + read + create,
-      cachedInputTokens: read, outputTokens: number(usage.output_tokens) ?? 0, authoritative: true };
   }
   const gemini = record(json.usageMetadata);
   if (gemini) {

@@ -1,10 +1,22 @@
 # ALLMIND
 
-Codex-style CLI coding agent powered by the [`flux-mind`](https://github.com/RasakiSSS/flux-mind) v2.1.0 elastic-fiber microkernel.
+Codex-style CLI coding agent powered by the [`flux-mind`](https://github.com/RasakiSSS/flux-mind) v3.0.0 single-step thought microkernel.
 
-Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines concurrent elastic fibers, real-time mid-flight steering, and Epoch-guarded writes with a modern agent workflow: global `~/.allmind/config.toml` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & `off`-default reasoning-effort switching, automatic remote model discovery when `models` is empty, 4-tier permissions with interactive approvals & `/undo`, Antigravity-style live LLM telemetry, and an anchored-bottom ANSI TUI.
+Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines single-step peer thoughts, async tool relays, priority queue scheduling, per-turn depth budgets, and Epoch-guarded writes with a modern CLI workflow: global `~/.allmind/config.toml` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & `off`-default reasoning-effort switching, automatic remote model discovery when `models` is empty, 4-tier permissions with interactive approvals & `/undo`, a 4-tab pure-CLI Flux Inspector, per-node `.jsonl` `.zip` session export, and an anchored-bottom ANSI TUI.
 
-## Highlights (v0.3.0)
+## Highlights (v0.4.0)
+
+- **Native `flux-mind v3.0.0` Runtime Integration**:
+  - Single-step peer thoughts with async tool relays (`onResultFocus`), tiered blackboard slicing, priority queue scheduling (`high | normal | low`), per-turn depth budgets (`/depth [unlimited|quick|standard|deep|long|<n>]` & `--depth`), and single-node termination (`/kill <thoughtId>` or `K` in Inspector).
+- **Pure-CLI `Flux Inspector` (`Ctrl+G` / `/inspect`) & Live Pulse HUD**:
+  - Keeps 1D terminal scrollback focused on clean dialogue, tool trees, and diffs while surfacing concurrent `flux-mind` internals inside a zero-jump, height-bounded 4-tab bottom drawer (`←/→` or `Alt+1..4` to switch tabs, `↑/↓` to browse, `Enter` to drill into a node, `K` to kill a node, `Del`/`Ctrl+X` to supersede a blackboard entry, `Esc` to close):
+    - **`[1 拓扑]`**: Real-time Unicode node tree (`★` mainline, `●` running, `◐` tool relay, `⏳` queued, `✓` dead, `✗` killed/error, `parentId`, `[relay]`/`[spawn]`/`[role]`, relay depth & priority).
+    - **`[2 节点]`**: Selected node's `focusPrompt`, relay source/tools, `contextTags`, token/board counts, and scrollable reasoning & tool timeline.
+    - **`[3 黑板]`**: Active & superseded Blackboard entries with full-content preview and interactive override (`/board supersede <id>`).
+    - **`[4 遥测&能量]`**: Antigravity-style live LLM telemetry (`tok/s`, `TTFT`, KV cache hit rate, compaction waterline) paired with `flux-mind`'s `EnergyLedger` (`Ctrl+T` opens directly to this tab).
+  - `/studio [port]` remains available whenever you want `flux-mind`'s built-in live Web demo without duplicating Web UI code.
+- **Per-Node `.jsonl` ZIP Session Export (`/export [path]` & `allmind export [id] [-o file.zip]`)**:
+  - Zero-dependency PKZIP archive writer built on Node's `node:zlib`, exporting `manifest.json` (session metadata + telemetry + node lineage graph), `main.jsonl` (dialogue, diffs, turns), `blackboard.jsonl` (write/supersede evolution + final entries), and `nodes/<NN>-<thoughtId>.jsonl` (one independent `.jsonl` per thought node with steps, reasoning, tool calls, surfaces, and transcript).
 
 - **Clean Global TOML Config (`~/.allmind/config.toml`) & `/config` Hot-Reload**:
   - Auto-created on first run with official `openai` (`openai-responses`) and `deepseek` (`openai-chat`) presets plus clear inline comments; also supports `anthropic` and `gemini` protocols.
@@ -66,14 +78,15 @@ allmind                                  # Interactive TUI in current workspace
 allmind -c                               # Continue latest workspace session
 allmind --provider deepseek              # Launch with DeepSeek preset
 allmind exec "Inspect src/ and run tests" # Headless one-shot execution
+allmind export -o session.zip            # Export latest workspace session as node-split .zip
 ```
 
 ## Key Shortcuts & Slash Commands
 
-- **Shortcuts**: `Enter` send / smart-complete · `Alt+Enter` or `\` newline · `Tab` complete `/` or `@file` · `Ctrl+T` toggle live telemetry drawer · `Ctrl+R` refresh remote models in `/model` · `Ctrl+C` stop / clear / exit
-- **Config & Models**: `/config [reload|open|path]`, `/provider`, `/model [name|list|refresh]`, `/models [refresh]`, `/effort [off|low|medium|high|xhigh|max|<custom>]`
-- **Telemetry & Context**: `/stats [live]`, `/context [tokens]`
-- **Workspace & Session**: `/workspace`, `/sessions`, `/resume [id]`, `/rename <title>`, `/permissions` (`/mode`), `/undo`, `/diff`, `/board`, `/status`, `/studio [port]`, `/verbose`, `/stop`, `/new`, `/exit`
+- **Shortcuts**: `Enter` send / smart-complete · `Alt+Enter` or `\` newline · `Tab` complete `/` or `@file` · `Ctrl+G` toggle 4-tab Flux Inspector (`←/→` tabs, `↑/↓` select, `Enter` inspect node, `K` kill node, `Del`/`Ctrl+X` supersede board entry) · `Ctrl+T` toggle Telemetry & Energy tab · `Ctrl+R` refresh remote models in `/model` · `Ctrl+C` stop / clear / exit
+- **Config & Models**: `/config [reload|open|path]`, `/provider`, `/model [name|list|refresh]`, `/models [refresh]`, `/effort [off|low|medium|high|xhigh|max|<custom>]`, `/depth [unlimited|quick|standard|deep|long|<n>]`
+- **Inspector, Control & Export**: `/inspect [topo|node|board|stats]`, `/kill <thoughtId> [reason]`, `/board [json|supersede <id>]`, `/stats [live]`, `/context [tokens]`, `/export [path]`
+- **Workspace & Session**: `/workspace`, `/sessions`, `/resume [id]`, `/rename <title>`, `/permissions` (`/mode`), `/undo`, `/diff`, `/status`, `/studio [port]`, `/verbose`, `/stop`, `/new`, `/exit`
 
 ## Testing
 

@@ -2,16 +2,16 @@ import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { TraceEvent } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
-import { parseEffortSetting, type ApprovalDecision, type ApprovalRequest } from '../types.js';
+import { parseDepthSetting, parseEffortSetting, type ApprovalDecision, type ApprovalRequest, type InspectorTab } from '../types.js';
 import { completeSlashCommand, extractAtMentionToken, formatFileMention } from './completer.js';
 import { ComposerState } from './composer.js';
 import { handleSlashCommand, Studio, warnMissingKey } from './commands.js';
 import { formatDiffCard, paint, plain } from './diff-view.js';
+import { FluxInspectorState, formatDepthShort, formatEnginePulseStrip, renderInspectorDrawer } from './inspector.js';
 import { TerminalRenderer } from './terminal.js';
 import { formatLogoBanner, formatUserTurn } from './markdown.js';
-import { formatTelemetryCard, formatTelemetryStrip } from '../telemetry/format.js';
-import { buildEffortPicker, buildModePicker, buildModelPicker, buildModelPickerOptions, buildProviderPicker, buildResumePicker, SelectPicker, StepWizard } from './picker.js';
-import { formatCompactTokens } from '../telemetry/format.js';
+import { formatCompactTokens, formatTelemetryStrip } from '../telemetry/format.js';
+import { buildDepthPicker, buildEffortPicker, buildModePicker, buildModelPicker, buildModelPickerOptions, buildProviderPicker, buildResumePicker, SelectPicker, StepWizard } from './picker.js';
 
 export { ComposerState } from './composer.js';
 
@@ -91,9 +91,11 @@ export class AllmindTui {
   private complete?: () => void;
   private pendingTab = false;
   private discardPaste = false;
-  private showTelemetry = false;
+  readonly inspector = new FluxInspectorState();
+  private lastInspectorNodeId?: string;
+  private lastInspectorBoardId?: string;
   private picker?: SelectPicker<unknown>;
-  private pickerKind?: 'mode' | 'effort' | 'provider' | 'model' | 'resume';
+  private pickerKind?: 'mode' | 'effort' | 'depth' | 'provider' | 'model' | 'resume';
   private wizard?: StepWizard;
   private wizardPaste?: string;
 
@@ -133,11 +135,12 @@ export class AllmindTui {
     });
   }
 
-  private pickerOpen = (kind: 'mode' | 'effort' | 'provider' | 'model' | 'resume'): void => {
+  private pickerOpen = (kind: 'mode' | 'effort' | 'depth' | 'provider' | 'model' | 'resume'): void => {
     this.pickerKind = kind;
     const config = this.session.getActiveConfig();
     if (kind === 'mode') this.picker = buildModePicker(this.session.policy.getMode());
     else if (kind === 'effort') this.picker = buildEffortPicker(config.reasoningEffort);
+    else if (kind === 'depth') this.picker = buildDepthPicker(this.session.getDepth());
     else if (kind === 'provider') this.picker = buildProviderPicker(Object.values(this.session.configStore.load().providers), config.providerName);
     else if (kind === 'model') {
       const profile = this.session.configStore.load().providers[config.providerName];
@@ -161,6 +164,10 @@ export class AllmindTui {
     if (value === '__custom__') { this.wizard = new StepWizard('Custom model', [{ key: 'model', label: 'Model name', placeholder: 'model-name' }]); return; }
     if (value === '__custom_effort__') {
       this.wizard = new StepWizard('Custom reasoning effort', [{ key: 'effort', label: 'Reasoning effort (e.g. max, minimal, auto)', placeholder: 'effort' }]);
+      return;
+    }
+    if (value === '__custom_depth__') {
+      this.wizard = new StepWizard('Custom depth budget', [{ key: 'depth', label: 'Per-turn energy (>= 10)', placeholder: '150' }]);
       return;
     }
     if (value === '__add__') {
@@ -197,6 +204,11 @@ export class AllmindTui {
         this.session.setReasoningEffort(parseEffortSetting(value));
         return;
       }
+      if (kind === 'depth') {
+        this.session.setDepth(parseDepthSetting(value)!);
+        this.studio.attach(this.session);
+        return;
+      }
       if (['read-only', 'ask', 'workspace-write', 'full-access'].includes(value)) {
         this.session.setMode(value as 'read-only' | 'ask' | 'workspace-write' | 'full-access');
       } else {
@@ -211,24 +223,26 @@ export class AllmindTui {
     const record = this.session.getSessionRecord();
     const config = this.session.getActiveConfig();
     const lines = [
-      'ALLMIND v0.3.0 | powered by flux-mind v2.1.0',
+      'ALLMIND v0.4.0 | powered by flux-mind v3.0.0',
       `Workspace  ${info.workspaceRoot} (${info.gitBranch ?? 'no branch'}, ${info.gitDirtyCount} dirty) | ${info.instructionFiles.length} instruction files`,
       `Session    ${record.id} (${record.title})`,
       `Model      ${config.providerName} / ${config.model} (${config.protocol} | effort:${config.reasoningEffort ?? 'off'})`,
-      `Mode       ${this.session.policy.getMode()}`,
+      `Mode       ${this.session.policy.getMode()} | depth:${formatDepthShort(this.session.getDepth())}`,
     ];
     this.renderer.status(formatLogoBanner(process.stdout.columns ?? 80, this.renderer.useColor));
     this.renderer.status(paint(plain(lines.join('\n')), 36, this.renderer.useColor));
     warnMissingKey(this);
-    this.renderer.status('Enter send | Alt+Enter newline | / commands | @ files | Ctrl+T telemetry | Ctrl+C stop/exit');
+    this.renderer.status('Enter send | Alt+Enter newline | / commands | @ files | Ctrl+G inspector | Ctrl+T stats | Ctrl+C stop/exit');
   }
 
   onTrace(event: TraceEvent): void {
-    if (event.type === 'FIBER_STEP') {
-      this.currentStep = `${event.thoughtId ?? ''} step ${event.data?.step}/${event.data?.maxSteps}`;
+    if (event.type === 'THOUGHT_START') {
+      const role = typeof event.data?.role === 'string' ? ` ${event.data.role}` : '';
+      this.currentStep = `${event.thoughtId ?? ''}${role}`.trim();
     }
     if (event.type === 'TOOL_DISPATCH') this.currentTool = String(event.data?.toolName ?? event.summary);
     if (event.type === 'TOOL_DONE') this.currentTool = '';
+    if (event.type === 'THOUGHT_DIE' || event.type === 'THOUGHT_KILL') this.currentStep = '';
     if (event.type === 'ENGINE_QUIESCENT' || event.type === 'ENGINE_STOPPED') {
       this.currentStep = '';
       this.currentTool = '';
@@ -239,11 +253,14 @@ export class AllmindTui {
   private status(): string {
     const config = this.session.getActiveConfig();
     const engine = this.session.engine;
+    const depth = this.session.getDepth();
     const label = engine.isQuiescent()
       ? '\u25cf Ready'
-      : `${spinner[this.frame % spinner.length]} \u26a1 ${engine.getStatus().activeThoughts} fibers | ${this.currentTool || this.currentStep || 'working'}`;
+      : `${spinner[this.frame % spinner.length]} \u26a1 ${this.currentTool || this.currentStep || 'working'}`;
+    const pulse = formatEnginePulseStrip(this.session.getEngineSnapshot(), this.session.getGraphSnapshot(), depth);
     const strip = formatTelemetryStrip(this.session.getTelemetry(), this.renderer.useColor);
-    return `${label} \u2502 ${strip} \u2502 Ctrl+T\n\u2500\u2500 ${config.providerName}/${config.model} [${config.reasoningEffort ?? 'off'}] | ${this.session.policy.getMode()} \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`;
+    const depthNote = depth !== 'unlimited' ? ` | depth:${formatDepthShort(depth)}` : '';
+    return `${label} \u2502 ${pulse} \u2502 ${strip} \u2502 Ctrl+G\n\u2500\u2500 ${config.providerName}/${config.model} [${config.reasoningEffort ?? 'off'}] | ${this.session.policy.getMode()}${depthNote} \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`;
   }
 
   private erase(): string {
@@ -263,7 +280,22 @@ export class AllmindTui {
       rows.push(paint(clip('💭 ' + this.reasoning.slice(4 - width), width), 2, color));
     }
     rows.push(...this.status().split('\n').map(line => paint(clip(line, width), 36, color)));
-    if (this.showTelemetry) rows.push(...formatTelemetryCard(this.session.getTelemetry(), width, color).split('\n'));
+    if (this.inspector.open) {
+      const maxRows = Math.max(6, Math.min(13, height - rows.length - 2));
+      const rendered = renderInspectorDrawer({
+        state: this.inspector,
+        snapshot: this.session.getEngineSnapshot(),
+        graph: this.session.getGraphSnapshot(),
+        telemetry: this.session.getTelemetry(),
+        depth: this.session.getDepth(),
+        width,
+        maxRows,
+        useColor: color,
+      });
+      this.lastInspectorNodeId = rendered.selectedNodeId;
+      this.lastInspectorBoardId = rendered.selectedBoardEntryId;
+      rows.push(...rendered.text.split('\n'));
+    }
     const request = this.approvals[0]?.request;
     let row = rows.length;
     let column = 0;
@@ -280,7 +312,7 @@ export class AllmindTui {
       const limit = Math.max(1, Math.min(8, height - rows.length - popup));
       const view = composerRows(this.composer, width, limit);
       if (!this.composer.buffer && !this.choices.length) {
-        view.lines[0] = `› ${paint('输入任务，@ 引用文件，/ 打开命令，Ctrl+T 切换遥测面板', 2, color)}`;
+        view.lines[0] = `› ${paint('输入任务，@ 引用文件，/ 打开命令，Ctrl+G 打开检视面板，Ctrl+T 遥测', 2, color)}`;
       }
       row += view.row;
       column = view.column;
@@ -398,7 +430,16 @@ export class AllmindTui {
     if (!text.trim() || this.closed) return;
     if (!text.trimStart().startsWith('/')) this.renderer.status(formatUserTurn(text, [], this.renderer.useColor));
     try {
-      if (!await handleSlashCommand(text.trim(), { ...this, openPicker: this.pickerOpen, toggleTelemetryDrawer: () => (this.showTelemetry = !this.showTelemetry) }) && !warnMissingKey(this)) {
+      if (!await handleSlashCommand(text.trim(), {
+        ...this,
+        openPicker: this.pickerOpen,
+        openInspector: (tab?: InspectorTab) => {
+          if (tab) this.inspector.openTab(tab);
+          else this.inspector.toggle();
+          this.dirty = true;
+        },
+        toggleTelemetryDrawer: () => this.inspector.toggleTab('stats'),
+      }) && !warnMissingKey(this)) {
         await this.session.submit(text);
       }
     } catch (error) {
@@ -456,8 +497,19 @@ export class AllmindTui {
       this.interrupt();
       return;
     }
+    if (key.ctrl && name === 'g') {
+      this.inspector.toggle();
+      this.dirty = true;
+      return;
+    }
     if (key.ctrl && name === 't') {
-      this.showTelemetry = !this.showTelemetry;
+      this.inspector.toggleTab('stats');
+      this.dirty = true;
+      return;
+    }
+    if (key.meta && value && ['1', '2', '3', '4'].includes(value)) {
+      const tabs: InspectorTab[] = ['topo', 'node', 'board', 'stats'];
+      this.inspector.openTab(tabs[Number(value) - 1]!);
       this.dirty = true;
       return;
     }
@@ -466,7 +518,52 @@ export class AllmindTui {
       if (name === 'escape') {
         approval.finish('deny');
       } else if (this.approvalInput || value === '/') {
-        if (name === 'return' || name === 'enter') {
+        if (this.inspector.open && !state.buffer && !this.choices.length) {
+      if (name === 'left') {
+        this.inspector.prevTab();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'right') {
+        this.inspector.nextTab();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'up') {
+        this.inspector.moveUp();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'down') {
+        this.inspector.moveDown();
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'return' || name === 'enter') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
+        this.inspector.selectedNodeId = this.lastInspectorNodeId;
+        this.inspector.openTab('node');
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'k' || value === 'K') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
+        const outcome = this.session.killThought(this.lastInspectorNodeId, 'cli_inspector_kill');
+        this.renderer.status(plain(outcome.ok ? `Killed ${this.lastInspectorNodeId} (${outcome.status}).` : (outcome.error ?? 'Not running.')));
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'delete' || (key.ctrl && name === 'x')) && this.inspector.tab === 'board' && this.lastInspectorBoardId) {
+        const outcome = this.session.supersedeBlackboardEntry(this.lastInspectorBoardId, 'cli_inspector_surgery');
+        if (!outcome.ok && outcome.error) this.renderer.status(plain(outcome.error));
+        this.dirty = true;
+        return;
+      }
+      if (name === 'escape') {
+        this.inspector.open = false;
+        this.dirty = true;
+        return;
+      }
+    }
+    if (name === 'return' || name === 'enter') {
           if (this.approvalInput === '/stop') {
             this.session.stop('user');
             for (const item of [...this.approvals]) item.finish('deny');
@@ -511,6 +608,10 @@ export class AllmindTui {
           try {
             if (result.model && Object.keys(result).length === 1) this.session.setModel(result.model);
             else if (result.effort && Object.keys(result).length === 1) this.session.setReasoningEffort(parseEffortSetting(result.effort));
+            else if (result.depth && Object.keys(result).length === 1) {
+              this.session.setDepth(parseDepthSetting(result.depth)!);
+              this.studio.attach(this.session);
+            }
             else if (result.name && result.protocol && result.baseUrl && result.model) {
               const credential = result.apiKeyOrEnv ?? '';
               const isEnvName = /^[A-Z][A-Z0-9_]{2,}$/.test(credential);
@@ -528,6 +629,51 @@ export class AllmindTui {
     if (key.ctrl && name === 'd' && !state.buffer) {
       this.exit();
       return;
+    }
+    if (this.inspector.open && !state.buffer && !this.choices.length) {
+      if (name === 'left') {
+        this.inspector.prevTab();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'right') {
+        this.inspector.nextTab();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'up') {
+        this.inspector.moveUp();
+        this.dirty = true;
+        return;
+      }
+      if (name === 'down') {
+        this.inspector.moveDown();
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'return' || name === 'enter') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
+        this.inspector.selectedNodeId = this.lastInspectorNodeId;
+        this.inspector.openTab('node');
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'k' || value === 'K') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
+        const outcome = this.session.killThought(this.lastInspectorNodeId, 'cli_inspector_kill');
+        this.renderer.status(plain(outcome.ok ? `Killed ${this.lastInspectorNodeId} (${outcome.status}).` : (outcome.error ?? 'Not running.')));
+        this.dirty = true;
+        return;
+      }
+      if ((name === 'delete' || (key.ctrl && name === 'x')) && this.inspector.tab === 'board' && this.lastInspectorBoardId) {
+        const outcome = this.session.supersedeBlackboardEntry(this.lastInspectorBoardId, 'cli_inspector_surgery');
+        if (!outcome.ok && outcome.error) this.renderer.status(plain(outcome.error));
+        this.dirty = true;
+        return;
+      }
+      if (name === 'escape') {
+        this.inspector.open = false;
+        this.dirty = true;
+        return;
+      }
     }
     if (name === 'return' || name === 'enter') {
       if (this.choices.length) {

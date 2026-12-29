@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveLLMConfigFromEnv } from 'flux-mind';
-import { defaultContextWindowForModel, normalizePermissionMode, parseEffortSetting } from '../types.js';
-import type { AllmindConfig, EffortLevel, PermissionMode, ProviderProfile, ResolvedProviderConfig } from '../types.js';
+import { defaultContextWindowForModel, normalizePermissionMode, parseDepthSetting, parseEffortSetting } from '../types.js';
+import type { AllmindConfig, DepthSetting, EffortLevel, PermissionMode, ProviderProfile, ResolvedProviderConfig } from '../types.js';
 import { parseConfigToml, serializeConfigToml } from './toml.js';
 
 export function resolveHomeDir(homeDir?: string): string {
@@ -21,6 +21,7 @@ const defaults: AllmindConfig = {
   version: 1,
   defaultProvider: 'openai',
   defaultMode: 'workspace-write',
+  defaultDepth: 'unlimited',
   defaultModel: undefined,
   defaultReasoningEffort: undefined,
   providers: {
@@ -81,6 +82,7 @@ export class ConfigStore {
       ...defaults,
       ...saved,
       defaultMode: normalizePermissionMode(saved.defaultMode ?? defaults.defaultMode),
+      defaultDepth: parseDepthSetting(saved.defaultDepth) ?? defaults.defaultDepth,
       providers,
     };
   }
@@ -220,6 +222,7 @@ export class ConfigStore {
     model?: string;
     reasoningEffort?: EffortLevel | 'off' | null;
     mode?: PermissionMode;
+    depth?: DepthSetting;
   }): AllmindConfig {
     const config = this.load();
     if (patch.providerName) {
@@ -259,6 +262,7 @@ export class ConfigStore {
       }
     }
     if (patch.mode) config.defaultMode = patch.mode;
+    if (patch.depth !== undefined) config.defaultDepth = patch.depth;
     this.save(config);
     return config;
   }

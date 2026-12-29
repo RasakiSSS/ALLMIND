@@ -7,7 +7,7 @@ import { normalizePermissionMode, type SessionRecord, type SessionSummary } from
 import { workspaceBucketId } from '../workspace/context.js';
 
 type SessionInit = Pick<SessionRecord, 'workspaceRoot' | 'provider' | 'protocol' | 'model' | 'mode'>
-  & Partial<Pick<SessionRecord, 'title' | 'gitBranch' | 'reasoningEffort' | 'blackboard'>>;
+  & Partial<Pick<SessionRecord, 'title' | 'gitBranch' | 'reasoningEffort' | 'depth' | 'blackboard'>>;
 
 export class SessionStore {
   private readonly homeDir: string;
@@ -36,6 +36,7 @@ export class SessionStore {
       model: init.model,
       reasoningEffort: init.reasoningEffort,
       mode: init.mode,
+      ...(init.depth !== undefined ? { depth: init.depth } : {}),
       turns: [],
       blackboard: init.blackboard ?? new Blackboard().exportState(),
     };

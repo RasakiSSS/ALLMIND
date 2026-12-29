@@ -1,4 +1,4 @@
-import { createLLMProvider, FluxEngine } from 'flux-mind';
+import { createLLMProvider, DEPTH_BUDGETS, FluxEngine } from 'flux-mind';
 import type { LLMInferInput, LLMProvider, ReasoningEffort } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { ModelCatalogCache } from './config/models.js';
@@ -8,26 +8,31 @@ import { ApprovalBroker } from './security/approvals.js';
 import { WorkspacePolicy } from './security/policy.js';
 import { UndoStack } from './security/undo.js';
 import { SessionStore } from './session/store.js';
+import { SessionGraphRecorder } from './session/recorder.js';
+import { exportSessionZip } from './session/export.js';
 import { estimateMessagesTokens } from './telemetry/estimator.js';
 import { runWithFetchTelemetry } from './telemetry/fetch-tap.js';
 import { TelemetryTracker } from './telemetry/tracker.js';
 import { createCodingTools } from './tools/index.js';
 import type {
   AllmindSessionOptions,
+  DepthSetting,
   EffortLevel,
   FileEditDiffRecord,
   PermissionMode,
   ProviderProfile,
   ResolvedProviderConfig,
+  SessionGraphSnapshot,
   SessionRecord,
   SessionTelemetrySnapshot,
 } from './types.js';
-import { defaultContextWindowForModel, parseEffortSetting } from './types.js';
+import { defaultContextWindowForModel, parseDepthSetting, parseEffortSetting } from './types.js';
 import { WorkspaceContext } from './workspace/context.js';
 
 export class MutableLLMProvider implements LLMProvider {
   private primary?: LLMProvider;
   private probe?: LLMProvider;
+  private recorder?: SessionGraphRecorder;
 
   constructor(
     private config: ResolvedProviderConfig,
@@ -36,6 +41,10 @@ export class MutableLLMProvider implements LLMProvider {
     private readonly temperature?: number,
     private readonly telemetry?: TelemetryTracker,
   ) {}
+
+  setRecorder(recorder?: SessionGraphRecorder): void {
+    this.recorder = recorder;
+  }
 
   get name(): string {
     return this.customProvider?.name ?? this.config.providerName;
@@ -52,14 +61,9 @@ export class MutableLLMProvider implements LLMProvider {
 
   private build(model: string): LLMProvider {
     const { protocol, baseUrl, apiKey, reasoningEffort, stream, timeoutMs, maxTokens } = this.config;
-    const knownFlux: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-    const wireEffort: ReasoningEffort | undefined = !reasoningEffort
-      ? undefined
-      : protocol === 'openai-chat' || protocol === 'openai-responses'
-        ? (reasoningEffort as ReasoningEffort)
-        : knownFlux.includes(reasoningEffort)
-          ? (reasoningEffort as ReasoningEffort)
-          : 'xhigh';
+    const wireEffort: ReasoningEffort | undefined = reasoningEffort
+      ? (reasoningEffort as ReasoningEffort)
+      : undefined;
     return createLLMProvider({
       protocol,
       instructions: this.instructions,
@@ -85,7 +89,40 @@ export class MutableLLMProvider implements LLMProvider {
       this.primary ??= this.build(this.config.model);
       delegate = this.primary;
     }
-    if (!this.telemetry) return delegate.inferStep(input, signal);
+    const startedAt = Date.now();
+    this.recorder?.onInferStart(input, this.config.model);
+    if (!this.telemetry) {
+      try {
+        const result = await delegate.inferStep(input, signal);
+        const totalMs = Date.now() - startedAt;
+        this.recorder?.onInferFinish(input, result, {
+          genNumber: 0,
+          thoughtId: input.packet.id,
+          step: input.step,
+          maxSteps: input.maxSteps,
+          model: this.config.model,
+          streaming: false,
+          startedAt,
+          ttftMs: null,
+          streamMs: totalMs,
+          totalMs,
+          streamTokPerSec: 0,
+          e2eTokPerSec: 0,
+          contextTokens: 0,
+          uncachedInputTokens: 0,
+          cachedInputTokens: 0,
+          cacheHitRate: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          contentToolTokens: 0,
+          authoritative: false,
+        });
+        return result;
+      } catch (error) {
+        this.recorder?.onInferError(input, this.config.model, error, Date.now() - startedAt);
+        throw error;
+      }
+    }
     const handle = this.telemetry.beginCall({ thoughtId: input.packet.id, step: input.step, maxSteps: input.maxSteps,
       model: this.config.model, estimatedInputTokens: estimateMessagesTokens(input.messages, input.tools, this.instructions) });
     const wrappedInput: LLMInferInput = { ...input, onDelta: delta => {
@@ -94,9 +131,14 @@ export class MutableLLMProvider implements LLMProvider {
     } };
     try {
       const { result, usage } = await runWithFetchTelemetry(() => delegate.inferStep(wrappedInput, signal));
-      handle.finish(result, usage);
+      const metrics = handle.finish(result, usage);
+      this.recorder?.onInferFinish(input, result, metrics);
       return result;
-    } catch (error) { handle.fail(); throw error; }
+    } catch (error) {
+      handle.fail();
+      this.recorder?.onInferError(input, this.config.model, error, Date.now() - startedAt);
+      throw error;
+    }
   }
 }
 
@@ -108,16 +150,27 @@ export interface ModelListResult {
   error?: string;
 }
 
+function resolveDepthBudget(depth?: DepthSetting): { unlimitedEnergy: boolean; turnEnergy: number } {
+  if (depth === undefined || depth === 'unlimited') return { unlimitedEnergy: true, turnEnergy: 100 };
+  if (typeof depth === 'number') return { unlimitedEnergy: false, turnEnergy: depth };
+  return { unlimitedEnergy: false, turnEnergy: DEPTH_BUDGETS[depth] };
+}
+
 export async function createAllmindSession(options: AllmindSessionOptions = {}) {
   const configStore = new ConfigStore(options);
   const workspace = new WorkspaceContext(options);
   const info = await workspace.inspect();
   const root = info.workspaceRoot;
   const store = new SessionStore(options);
+  const loadedConfig = configStore.load();
+  let activeDepth: DepthSetting = options.depth
+    ?? (options.unlimitedEnergy === false
+      ? (options.initialEnergy ?? 'standard')
+      : (loadedConfig.defaultDepth ?? 'unlimited'));
   const policy = new WorkspacePolicy({
     ...options,
     workspaceRoot: root,
-    mode: options.mode ?? configStore.load().defaultMode,
+    mode: options.mode ?? loadedConfig.defaultMode,
   });
   const approvals = new ApprovalBroker({
     workspaceRoot: root,
@@ -147,10 +200,13 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       model: active.model,
       reasoningEffort: active.reasoningEffort,
       mode: policy.getMode(),
+      depth: activeDepth,
     });
   }
 
   function build(record: SessionRecord) {
+    const recorder = new SessionGraphRecorder(record.graph);
+    provider.setRecorder(recorder);
     const undoStack = new UndoStack();
     const diffs: FileEditDiffRecord[] = [];
     for (let i = record.turns.length - 1; i >= 0 && diffs.length < 30; i--) {
@@ -180,35 +236,41 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     function saveSession(): SessionRecord {
       record.blackboard = engine.exportBlackboard();
       record.telemetry = telemetry.exportSnapshot();
+      recorder.syncEngineSnapshot(engine.getSnapshot('live'));
+      record.graph = recorder.exportSnapshot();
       store.saveSession(record);
       return record;
     }
 
+    const budget = resolveDepthBudget(record.depth ?? activeDepth);
     const engine = new FluxEngine({
       provider,
       tools,
-      defaultMaxSteps: options.defaultMaxSteps ?? 16,
-      maxAutoRelays: 8,
+      maxRelayDepth: options.maxRelayDepth ?? options.maxAutoRelays ?? 128,
+      maxUnpinnedToolResultChars: 2400,
       maxConcurrency: options.maxConcurrency ?? 4,
-      unlimitedEnergy: options.unlimitedEnergy ?? true,
+      unlimitedEnergy: budget.unlimitedEnergy,
+      maxSessionEnergy: options.maxSessionEnergy ?? null,
+      defaultImpulseEnergy: budget.turnEnergy,
       autoReplenishOnIdle: true,
       enableQuiescenceGuard: true,
       quiet: true,
       traceFilePath: options.traceFilePath ?? null,
       toolDedupTtlMs: 0,
-      maxForkContextChars: Math.max(48_000, Math.floor((active.contextWindowTokens ?? 200_000) * 3)),
       onStream: options.onStream,
       onSurface(output) {
+        recorder.onSurface(output);
         record.turns.push({ timestamp: Date.now(), kind: 'surface', text: output.message });
         options.onSurface?.(output);
       },
       onTrace(event) {
+        recorder.onTrace(event);
         if (event.type === 'ENGINE_QUIESCENT') saveSession();
         options.onTrace?.(event);
       },
     });
     engine.importBlackboard(record.blackboard);
-    return { record, tools, undoStack, diffs, engine, saveSession };
+    return { record, tools, undoStack, diffs, engine, recorder, saveSession };
   }
 
   let current = build(newRecord());
@@ -234,6 +296,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     const config = record.provider === active.providerName && record.protocol === active.protocol
       ? active
       : configStore.resolveActiveProvider({ providerName: record.provider, protocol: record.protocol });
+    activeDepth = options.depth ?? record.depth ?? activeDepth;
     const next = build(record);
     current.engine.dispose();
     current = next;
@@ -288,10 +351,11 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
         record.title = text.trim().split('\n')[0]!.slice(0, 80) || record.title;
       }
       record.turns.push({ timestamp: Date.now(), kind: 'user', text, meta: { referencedFiles } });
+      const { turnEnergy } = resolveDepthBudget(activeDepth);
       if (engine.getStatus().rootIntentId) {
-        return { kind: 'injected' as const, ...engine.injectUserInput(expandedText) };
+        return { kind: 'injected' as const, ...engine.injectUserInput(expandedText, turnEnergy) };
       }
-      return { kind: 'started' as const, rootIntentId: engine.startIntent(expandedText, options.initialEnergy) };
+      return { kind: 'started' as const, rootIntentId: engine.startIntent(expandedText, options.initialEnergy ?? turnEnergy) };
     },
     stop(reason?: string) {
       current.engine.stop(reason);
@@ -331,6 +395,32 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       policy.setMode(mode);
       configStore.persistSelection({ mode });
       configure(active);
+    },
+    getDepth(): DepthSetting {
+      return activeDepth;
+    },
+    setDepth(depth: DepthSetting): DepthSetting {
+      const next = parseDepthSetting(depth) ?? 'unlimited';
+      const prevUnlimited = resolveDepthBudget(activeDepth).unlimitedEnergy;
+      const nextUnlimited = resolveDepthBudget(next).unlimitedEnergy;
+      if (prevUnlimited !== nextUnlimited && !current.engine.isQuiescent()) {
+        throw new Error('Use /stop before switching between unlimited and finite depth.');
+      }
+      activeDepth = next;
+      current.record.depth = next;
+      configStore.persistSelection({ depth: next });
+      if (prevUnlimited !== nextUnlimited || current.engine.isQuiescent()) {
+        const saved = current.saveSession();
+        const rebuilt = build(saved);
+        current.engine.dispose();
+        current = rebuilt;
+      }
+      return activeDepth;
+    },
+    killThought(thoughtId: string, reason = 'manual_kill') {
+      const result = current.engine.killThought(thoughtId, reason);
+      if (result.ok) current.saveSession();
+      return result;
     },
     setModel(model: string) {
       const configuredContext = configStore.hasExplicitContextWindow(active.providerName);
@@ -422,6 +512,26 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     },
     saveSession() {
       return current.saveSession();
+    },
+    getEngineSnapshot() {
+      return current.engine.getSnapshot('live');
+    },
+    getGraphSnapshot(): SessionGraphSnapshot {
+      current.recorder.syncEngineSnapshot(current.engine.getSnapshot('live'));
+      return current.recorder.exportSnapshot();
+    },
+    supersedeBlackboardEntry(entryId: string, reason = 'manual_memory_surgery') {
+      const result = current.engine.supersedeEntry(entryId, reason);
+      if (result.ok) current.saveSession();
+      return result;
+    },
+    async exportSession(outputPath?: string) {
+      const saved = current.saveSession();
+      return exportSessionZip(saved, {
+        outputPath,
+        defaultDir: root,
+        energyLedger: current.engine.getEnergyLedger(),
+      });
     },
   };
 }
