@@ -57,7 +57,12 @@ export function formatToolDispatch(toolName: string, args: Record<string, unknow
   return paint('  ├─ ' + (compact.length > 180 ? compact.slice(0, 179) + '…' : compact), 2, useColor);
 }
 
-export function formatToolDone(toolName: string, ok: boolean, durationMs: number, useColor = true): string {
-  const label = `  └─ ${ok ? '✓' : '✗'} ${plain(toolName)} ${Math.round(durationMs)}ms`;
+export function formatToolDone(toolName: string, ok: boolean, durationMs: number, useColor = true, dedupMode?: string): string {
+  const suffix = dedupMode === 'cache_hit'
+    ? ' (cached)'
+    : dedupMode === 'in_flight_coalesced'
+      ? ' (coalesced)'
+      : '';
+  const label = `  └─ ${ok ? '✓' : '✗'} ${plain(toolName)} ${Math.round(durationMs)}ms${suffix}`;
   return paint(label, ok ? 32 : 31, useColor);
 }

@@ -16,6 +16,8 @@ export { WorkspaceContext, workspaceBucketId } from './workspace/context.js';
 export { SessionStore } from './session/store.js';
 export { SessionGraphRecorder } from './session/recorder.js';
 export { buildSessionZipEntries, exportSessionZip } from './session/export.js';
+export { buildEngineArchiveFromRecord, decodeSessionZipBuffer, importSessionZipFile, renderOfflineArchiveInspection } from './session/import.js';
+export type { ImportArchiveOptions, ImportedSessionArchive } from './session/import.js';
 export type { SessionExportResult } from './session/export.js';
 export { crc32, createZipArchive, readZipArchive } from './utils/zip.js';
 export type { ZipInputEntry } from './utils/zip.js';

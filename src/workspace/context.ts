@@ -50,6 +50,7 @@ export class WorkspaceContext {
   private readonly homeDir: string;
   private readonly gitRoot: string | null;
   private cache?: { files: string[]; expires: number; limit: number };
+  private revision = 0;
 
   constructor(options: { workspaceRoot?: string; homeDir?: string; detectGitRoot?: boolean } = {}) {
     const start = path.resolve(options.workspaceRoot ?? process.cwd());
@@ -104,8 +105,13 @@ export class WorkspaceContext {
     return info;
   }
 
+  get mutationVersion(): number {
+    return this.revision;
+  }
+
   invalidateFileCache(): void {
     this.cache = undefined;
+    this.revision += 1;
   }
 
   async listWorkspaceFiles(limit = 2000): Promise<string[]> {

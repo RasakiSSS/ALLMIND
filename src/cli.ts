@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -6,8 +7,11 @@ import { loadDotEnv } from 'flux-mind';
 import { createAllmindSession } from './agent.js';
 import type { AllmindSession } from './agent.js';
 import { exportSessionZip } from './session/export.js';
+import { ConfigStore } from './config/store.js';
 import { SessionStore } from './session/store.js';
-import { normalizePermissionMode, parseDepthSetting, type CliParsedArgs } from './types.js';
+import { importSessionZipFile, renderOfflineArchiveInspection } from './session/import.js';
+import { INSPECTOR_TABS } from './ui/inspector.js';
+import { ALLMIND_VERSION, normalizePermissionMode, parseDepthSetting, type CliParsedArgs } from './types.js';
 import { WorkspaceContext } from './workspace/context.js';
 import {
   commandHelp,
@@ -24,11 +28,9 @@ import { AllmindTui } from './ui/tui.js';
 export function parseCliArgs(argv: string[]): CliParsedArgs {
   const result: CliParsedArgs = { command: 'repl', verbose: false, quiet: false, json: false };
   let index = 0;
-  if (argv[0] === 'exec') {
-    result.command = 'exec';
-    index++;
-  } else if (argv[0] === 'export') {
-    result.command = 'export';
+  const command = argv[0];
+  if (command === 'exec' || command === 'export' || command === 'import' || command === 'inspect') {
+    result.command = command;
     index++;
   }
   for (; index < argv.length; index++) {
@@ -42,6 +44,7 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     switch (flag) {
       case '-p':
       case '--prompt':
+        if (command === 'inspect' || command === 'import') throw new Error(`Unexpected argument: ${flag}`);
         result.command = 'exec';
         result.prompt = take();
         break;
@@ -71,6 +74,13 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
       case '--depth':
         result.depth = parseDepthSetting(take());
         break;
+      case '--tab': {
+        const value = take();
+        const tab = INSPECTOR_TABS.find(name => name === value);
+        if (!tab) throw new Error(`Invalid --tab: ${value} (expected ${INSPECTOR_TABS.join('|')})`);
+        result.inspectTab = tab;
+        break;
+      }
       case '--cwd':
         result.cwd = take();
         break;
@@ -110,6 +120,11 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
         return { ...result, command: 'version' };
       default:
         if (flag.startsWith('-') && flag !== '-') throw new Error(`Unknown option: ${flag}`);
+        if (result.command === 'import' || result.command === 'inspect') {
+          if (result.archivePath !== undefined) throw new Error(`Unexpected argument: ${flag}`);
+          result.archivePath = flag;
+          break;
+        }
         if (result.command === 'export') {
           if (result.exportSessionId !== undefined) throw new Error(`Unexpected argument: ${flag}`);
           result.exportSessionId = flag;
@@ -124,17 +139,20 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
 }
 
 function help(): string {
-  return `ALLMIND v0.4.0 · powered by flux-mind v3.0.0
+  return `ALLMIND v${ALLMIND_VERSION} · powered by flux-mind v3.0.0
 
   allmind [prompt] [options]        Interactive TUI or line REPL
   allmind exec <prompt|-> [options] Run once, or read stdin with -
   allmind export [id] [-o file.zip] Export a session as a node-split .zip archive
+  allmind import <file.zip>         Save an ALLMIND or Flux Studio session in the workspace
+  allmind inspect <file.zip>        Inspect an archive offline without saving it
   allmind -p, --prompt <prompt>     Run once (defaults to workspace-write)
 
 Options
   -c, --continue                    Continue the latest workspace session
   -r, --resume [id]                 Resume by ID, unique prefix or latest
   -o, --output <path>               Output .zip path for allmind export
+  --tab <topo|node|board|stats>     Select an offline inspector tab (default: topo)
   --provider <name>                 Select a configured provider
   --protocol <protocol>             openai-chat | openai-responses | anthropic | gemini
   --model <model>                   Override the model
@@ -149,7 +167,7 @@ Options
   --trace <file>                    Write an engine trace
   -v, --verbose                     Show detailed trace events
   -q, --quiet                       Hide trace and diff output
-  --json                            Print newline-delimited JSON events
+  --json                            Print JSON results or newline-delimited events
   -h, --help                        Show help
   -V, --version                     Print version
 
@@ -195,7 +213,40 @@ async function lineRepl(session: AllmindSession, renderer: TerminalRenderer, stu
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.command === 'help' || args.command === 'version') {
-    console.log(args.command === 'help' ? help() : '0.4.0');
+    console.log(args.command === 'help' ? help() : ALLMIND_VERSION);
+    return;
+  }
+  if (args.command === 'inspect') {
+    if (!args.archivePath) throw new Error('Usage: allmind inspect <file.zip> [--tab topo|node|board|stats] [--json]');
+    const imported = await importSessionZipFile(path.resolve(process.cwd(), args.archivePath));
+    const { format, record: session, engineArchive: { counters, energyLedger } } = imported;
+    console.log(args.json
+      ? JSON.stringify({ format, session, counters, energyLedger }, null, 2)
+      : renderOfflineArchiveInspection(imported, {
+          tab: args.inspectTab ?? 'topo',
+          width: Math.max(60, (process.stdout.columns ?? 88) - 2),
+          maxRows: 20,
+          useColor: Boolean(process.stdout.isTTY && !process.env.NO_COLOR),
+        }));
+    return;
+  }
+  if (args.command === 'import') {
+    if (!args.archivePath) throw new Error('Usage: allmind import <file.zip> [--cwd <dir>]');
+    const archiveFile = path.resolve(process.cwd(), args.archivePath);
+    const info = await new WorkspaceContext({ workspaceRoot: args.cwd }).inspect();
+    const { workspaceRoot, gitBranch } = info;
+    const { format, record, nodeCount, boardEntryCount } = await importSessionZipFile(archiveFile, { workspaceRoot, gitBranch });
+    const store = new SessionStore();
+    // An imported archive must not grant broader permissions on a later resume.
+    record.mode = new ConfigStore().load().defaultMode;
+    const originalId = record.id;
+    while (store.loadSession(workspaceRoot, record.id)) {
+      record.id = `${originalId}-${randomBytes(2).toString('hex')}`;
+    }
+    store.saveSession(record);
+    console.log(args.json
+      ? JSON.stringify({ format, sessionId: record.id, nodeCount, boardEntryCount }, null, 2)
+      : `Imported ${format} (${nodeCount} nodes, ${boardEntryCount} board entries) as ${record.id}. Resume with allmind -r ${record.id}`);
     return;
   }
   if (args.command === 'export') {

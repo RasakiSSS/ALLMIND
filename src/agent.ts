@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { createLLMProvider, DEPTH_BUDGETS, FluxEngine } from 'flux-mind';
-import type { LLMInferInput, LLMProvider, ReasoningEffort } from 'flux-mind';
+import type { LLMInferInput, LLMProvider, ReasoningEffort, SessionArchiveData, ThoughtPacket } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { ModelCatalogCache } from './config/models.js';
 import type { FetchedModelInfo } from './config/models.js';
@@ -9,6 +10,7 @@ import { WorkspacePolicy } from './security/policy.js';
 import { UndoStack } from './security/undo.js';
 import { SessionStore } from './session/store.js';
 import { SessionGraphRecorder } from './session/recorder.js';
+import { buildEngineArchiveFromRecord, importSessionZipFile } from './session/import.js';
 import { exportSessionZip } from './session/export.js';
 import { estimateMessagesTokens } from './telemetry/estimator.js';
 import { runWithFetchTelemetry } from './telemetry/fetch-tap.js';
@@ -47,7 +49,29 @@ export class MutableLLMProvider implements LLMProvider {
   }
 
   get name(): string {
-    return this.customProvider?.name ?? this.config.providerName;
+    return this.customProvider?.name ?? `${this.config.providerName}/${this.config.model}`;
+  }
+
+  shouldUseProbe(packet: ThoughtPacket): boolean {
+    if (!this.config.probeModel) return false;
+    if (packet.role === 'probe') return true;
+    if (packet.parentId === null) return false;
+    if (packet.incomingRelay) {
+      const origin = this.recorder?.providerForThought(packet.incomingRelay.fromThoughtId);
+      return origin === `${this.config.providerName}/${this.config.probeModel}`;
+    }
+    if (packet.parentId.startsWith('resonance:quiescence_synthesis')) return false;
+    return true;
+  }
+
+  resolveForPacket(packet: ThoughtPacket): LLMProvider {
+    const useProbe = this.shouldUseProbe(packet);
+    if (!useProbe) return this;
+    const probeModel = this.config.probeModel!;
+    return {
+      name: `${this.config.providerName}/${probeModel}`,
+      inferStep: (input, signal) => this.inferWithTarget(input, true, signal),
+    };
   }
 
   configure(patch: Partial<ResolvedProviderConfig> & { instructions?: string }): void {
@@ -79,9 +103,15 @@ export class MutableLLMProvider implements LLMProvider {
   }
 
   async inferStep(input: LLMInferInput, signal?: AbortSignal) {
+    return this.inferWithTarget(input, this.shouldUseProbe(input.packet), signal);
+  }
+
+  private async inferWithTarget(input: LLMInferInput, useProbe: boolean, signal?: AbortSignal) {
+    const probeModel = useProbe ? this.config.probeModel : undefined;
+    const selectedModel = probeModel ?? this.config.model;
     let delegate: LLMProvider;
-    if (input.packet.parentId !== null && this.config.probeModel) {
-      this.probe ??= this.build(this.config.probeModel);
+    if (probeModel) {
+      this.probe ??= this.build(probeModel);
       delegate = this.probe;
     } else if (this.customProvider) {
       delegate = this.customProvider;
@@ -89,8 +119,11 @@ export class MutableLLMProvider implements LLMProvider {
       this.primary ??= this.build(this.config.model);
       delegate = this.primary;
     }
+    const providerLabel = probeModel
+      ? `${this.config.providerName}/${probeModel}`
+      : (this.customProvider?.name ?? `${this.config.providerName}/${this.config.model}`);
     const startedAt = Date.now();
-    this.recorder?.onInferStart(input, this.config.model);
+    this.recorder?.onInferStart(input, selectedModel, providerLabel);
     if (!this.telemetry) {
       try {
         const result = await delegate.inferStep(input, signal);
@@ -100,7 +133,7 @@ export class MutableLLMProvider implements LLMProvider {
           thoughtId: input.packet.id,
           step: input.step,
           maxSteps: input.maxSteps,
-          model: this.config.model,
+          model: selectedModel,
           streaming: false,
           startedAt,
           ttftMs: null,
@@ -119,12 +152,12 @@ export class MutableLLMProvider implements LLMProvider {
         });
         return result;
       } catch (error) {
-        this.recorder?.onInferError(input, this.config.model, error, Date.now() - startedAt);
+        this.recorder?.onInferError(input, selectedModel, error, Date.now() - startedAt);
         throw error;
       }
     }
     const handle = this.telemetry.beginCall({ thoughtId: input.packet.id, step: input.step, maxSteps: input.maxSteps,
-      model: this.config.model, estimatedInputTokens: estimateMessagesTokens(input.messages, input.tools, this.instructions) });
+      model: selectedModel, estimatedInputTokens: estimateMessagesTokens(input.messages, input.tools, this.instructions) });
     const wrappedInput: LLMInferInput = { ...input, onDelta: delta => {
       input.onDelta?.(delta);
       handle.onDelta(delta.kind === 'reasoning' ? 'reasoning' : delta.kind === 'tool_args' ? 'tool_args' : 'text', delta.delta);
@@ -136,7 +169,7 @@ export class MutableLLMProvider implements LLMProvider {
       return result;
     } catch (error) {
       handle.fail();
-      this.recorder?.onInferError(input, this.config.model, error, Date.now() - startedAt);
+      this.recorder?.onInferError(input, selectedModel, error, Date.now() - startedAt);
       throw error;
     }
   }
@@ -204,9 +237,8 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     });
   }
 
-  function build(record: SessionRecord) {
+  function build(record: SessionRecord, engineArchive?: SessionArchiveData) {
     const recorder = new SessionGraphRecorder(record.graph);
-    provider.setRecorder(recorder);
     const undoStack = new UndoStack();
     const diffs: FileEditDiffRecord[] = [];
     for (let i = record.turns.length - 1; i >= 0 && diffs.length < 30; i--) {
@@ -223,6 +255,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       shellTimeoutMs: options.shellTimeoutMs,
       approvals,
       undoStack,
+      getCacheVersion: () => workspace.mutationVersion,
       onWorkspaceMutated: () => workspace.invalidateFileCache(),
       onFileDiff(diff) {
         diffs.unshift(diff);
@@ -245,6 +278,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     const budget = resolveDepthBudget(record.depth ?? activeDepth);
     const engine = new FluxEngine({
       provider,
+      resolveProvider: packet => options.resolveProvider?.(packet) ?? provider.resolveForPacket(packet),
       tools,
       maxRelayDepth: options.maxRelayDepth ?? options.maxAutoRelays ?? 128,
       maxUnpinnedToolResultChars: 2400,
@@ -256,11 +290,11 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       enableQuiescenceGuard: true,
       quiet: true,
       traceFilePath: options.traceFilePath ?? null,
-      toolDedupTtlMs: 0,
+      toolDedupTtlMs: options.toolDedupTtlMs ?? 3000,
       onStream: options.onStream,
       onSurface(output) {
         recorder.onSurface(output);
-        record.turns.push({ timestamp: Date.now(), kind: 'surface', text: output.message });
+        record.turns.push({ timestamp: output.timestamp, kind: 'surface', text: output.message });
         options.onSurface?.(output);
       },
       onTrace(event) {
@@ -269,7 +303,14 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
         options.onTrace?.(event);
       },
     });
-    engine.importBlackboard(record.blackboard);
+    if (engineArchive) {
+      engine.importSession(engineArchive);
+    } else if (record.blackboard.entries.length || record.graph?.nodeOrder.length) {
+      engine.importSession(buildEngineArchiveFromRecord(record));
+    } else {
+      engine.importBlackboard(record.blackboard);
+    }
+    provider.setRecorder(recorder);
     return { record, tools, undoStack, diffs, engine, recorder, saveSession };
   }
 
@@ -293,7 +334,8 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       ? store.loadLatestSession(root)
       : store.loadSession(root, idOrLatest);
     if (!record) return null;
-    const config = record.provider === active.providerName && record.protocol === active.protocol
+    const knownProvider = Object.hasOwn(configStore.load().providers, record.provider);
+    const config = !knownProvider || (record.provider === active.providerName && record.protocol === active.protocol)
       ? active
       : configStore.resolveActiveProvider({ providerName: record.provider, protocol: record.protocol });
     activeDepth = options.depth ?? record.depth ?? activeDepth;
@@ -304,7 +346,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     policy.setMode(options.mode ?? record.mode);
     configure({
       ...config,
-      model: record.model,
+      model: knownProvider ? record.model : active.model,
       reasoningEffort: record.reasoningEffort,
     });
     return record;
@@ -378,7 +420,10 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
         ? active.providerName
         : undefined;
       const refreshed = configStore.resolveActiveProvider(providerName ? { providerName } : {});
-      if (options.mode === undefined) policy.setMode(config.defaultMode);
+      if (options.mode === undefined && policy.getMode() !== config.defaultMode) {
+        policy.setMode(config.defaultMode);
+        workspace.invalidateFileCache();
+      }
       telemetry.setContextWindow(refreshed.contextWindowTokens ?? 200_000);
       return configure(refreshed);
     },
@@ -392,6 +437,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       return current.record;
     },
     setMode(mode: PermissionMode) {
+      if (policy.getMode() !== mode) workspace.invalidateFileCache();
       policy.setMode(mode);
       configStore.persistSelection({ mode });
       configure(active);
@@ -524,6 +570,33 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       const result = current.engine.supersedeEntry(entryId, reason);
       if (result.ok) current.saveSession();
       return result;
+    },
+    async importSession(zipPath: string) {
+      if (!current.engine.isQuiescent()) throw new Error('Use /stop before importing a session.');
+      const previous = current;
+      const imported = await importSessionZipFile(zipPath, {
+        workspaceRoot: root, gitBranch: info.gitBranch,
+        defaultProvider: active.providerName, defaultProtocol: active.protocol,
+        defaultModel: active.model, defaultMode: policy.getMode(),
+      });
+      if (previous !== current || !current.engine.isQuiescent()) {
+        throw new Error('Session changed during import. Retry when idle.');
+      }
+      const { record, engineArchive, format, nodeCount, boardEntryCount } = imported;
+      const originalId = record.id;
+      while (store.loadSession(root, record.id)) {
+        record.id = `${originalId}-${randomBytes(2).toString('hex')}`;
+      }
+      engineArchive.session.id = record.id;
+      record.mode = policy.getMode();
+      store.saveSession(record);
+      activeDepth = record.depth ?? activeDepth;
+      const next = build(record, engineArchive);
+      current.engine.dispose();
+      current = next;
+      if (record.telemetry) telemetry.importSnapshot(record.telemetry);
+      else telemetry.reset(active.contextWindowTokens);
+      return { format, record, nodeCount, boardEntryCount };
     },
     async exportSession(outputPath?: string) {
       const saved = current.saveSession();

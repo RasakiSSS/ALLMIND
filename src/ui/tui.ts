@@ -2,7 +2,7 @@ import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { TraceEvent } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
-import { parseDepthSetting, parseEffortSetting, type ApprovalDecision, type ApprovalRequest, type InspectorTab } from '../types.js';
+import { ALLMIND_VERSION, parseDepthSetting, parseEffortSetting, type ApprovalDecision, type ApprovalRequest, type InspectorTab } from '../types.js';
 import { completeSlashCommand, extractAtMentionToken, formatFileMention } from './completer.js';
 import { ComposerState } from './composer.js';
 import { handleSlashCommand, Studio, warnMissingKey } from './commands.js';
@@ -223,7 +223,7 @@ export class AllmindTui {
     const record = this.session.getSessionRecord();
     const config = this.session.getActiveConfig();
     const lines = [
-      'ALLMIND v0.4.0 | powered by flux-mind v3.0.0',
+      `ALLMIND v${ALLMIND_VERSION} | powered by flux-mind v3.0.0`,
       `Workspace  ${info.workspaceRoot} (${info.gitBranch ?? 'no branch'}, ${info.gitDirtyCount} dirty) | ${info.instructionFiles.length} instruction files`,
       `Session    ${record.id} (${record.title})`,
       `Model      ${config.providerName} / ${config.model} (${config.protocol} | effort:${config.reasoningEffort ?? 'off'})`,
@@ -518,52 +518,7 @@ export class AllmindTui {
       if (name === 'escape') {
         approval.finish('deny');
       } else if (this.approvalInput || value === '/') {
-        if (this.inspector.open && !state.buffer && !this.choices.length) {
-      if (name === 'left') {
-        this.inspector.prevTab();
-        this.dirty = true;
-        return;
-      }
-      if (name === 'right') {
-        this.inspector.nextTab();
-        this.dirty = true;
-        return;
-      }
-      if (name === 'up') {
-        this.inspector.moveUp();
-        this.dirty = true;
-        return;
-      }
-      if (name === 'down') {
-        this.inspector.moveDown();
-        this.dirty = true;
-        return;
-      }
-      if ((name === 'return' || name === 'enter') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
-        this.inspector.selectedNodeId = this.lastInspectorNodeId;
-        this.inspector.openTab('node');
-        this.dirty = true;
-        return;
-      }
-      if ((name === 'k' || value === 'K') && this.inspector.tab === 'topo' && this.lastInspectorNodeId) {
-        const outcome = this.session.killThought(this.lastInspectorNodeId, 'cli_inspector_kill');
-        this.renderer.status(plain(outcome.ok ? `Killed ${this.lastInspectorNodeId} (${outcome.status}).` : (outcome.error ?? 'Not running.')));
-        this.dirty = true;
-        return;
-      }
-      if ((name === 'delete' || (key.ctrl && name === 'x')) && this.inspector.tab === 'board' && this.lastInspectorBoardId) {
-        const outcome = this.session.supersedeBlackboardEntry(this.lastInspectorBoardId, 'cli_inspector_surgery');
-        if (!outcome.ok && outcome.error) this.renderer.status(plain(outcome.error));
-        this.dirty = true;
-        return;
-      }
-      if (name === 'escape') {
-        this.inspector.open = false;
-        this.dirty = true;
-        return;
-      }
-    }
-    if (name === 'return' || name === 'enter') {
+        if (name === 'return' || name === 'enter') {
           if (this.approvalInput === '/stop') {
             this.session.stop('user');
             for (const item of [...this.approvals]) item.finish('deny');

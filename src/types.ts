@@ -2,13 +2,17 @@ import type {
   BlackboardSerializedState,
   DepthPreset,
   FiberStreamEvent,
+  FluxEngineOptions,
   LLMProtocol,
   LLMProvider,
   ReasoningEffort,
   SpawnPriority,
   SurfaceOutput,
+  ThoughtConstraints,
   TraceEvent,
 } from 'flux-mind';
+
+export const ALLMIND_VERSION = '0.5.0';
 
 export type PermissionMode = 'read-only' | 'ask' | 'workspace-write' | 'full-access';
 
@@ -289,6 +293,8 @@ export type RecordedFiberStatus =
 export interface RecordedFiberNode {
   id: string;
   role?: string;
+  provider?: string;
+  constraints?: ThoughtConstraints;
   originKind?: 'root' | 'tool_relay' | 'spawn' | 'review' | 'resonance';
   priority?: SpawnPriority;
   relayDepth?: number;
@@ -401,7 +407,9 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
   onFileDiff?: (record: FileEditDiffRecord) => void;
   onStream?: (event: FiberStreamEvent) => void;
   shellTimeoutMs?: number;
+  toolDedupTtlMs?: number;
   provider?: LLMProvider;
+  resolveProvider?: FluxEngineOptions['resolveProvider'];
   baseUrl?: string;
   apiKey?: string;
   model?: string;
@@ -423,9 +431,11 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
 }
 
 export interface CliParsedArgs extends LaunchOptions {
-  command: 'repl' | 'exec' | 'export' | 'help' | 'version';
+  command: 'repl' | 'exec' | 'export' | 'import' | 'inspect' | 'help' | 'version';
   prompt?: string;
   exportSessionId?: string;
+  archivePath?: string;
+  inspectTab?: InspectorTab;
   outputPath?: string;
   cwd?: string;
   mode?: PermissionMode;

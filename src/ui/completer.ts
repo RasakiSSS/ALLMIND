@@ -33,6 +33,7 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: '/stats', usage: '/stats [live]', description: 'Show or toggle live LLM telemetry card' },
   { name: '/inspect', usage: '/inspect [topo|node|board|stats]', description: 'Open or print Flux Inspector (Ctrl+G)' },
   { name: '/export', usage: '/export [path]', description: 'Export session as node-split .zip archive' },
+  { name: '/import', usage: '/import <path.zip>', description: 'Import an ALLMIND or Flux Studio .zip session' },
   { name: '/context', usage: '/context [tokens]', description: 'Show or set context compaction waterline' },
   {
     name: '/rename',

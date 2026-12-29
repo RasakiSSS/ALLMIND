@@ -1,4 +1,5 @@
 import zlib from 'node:zlib';
+import { readZipBuffer } from 'flux-mind';
 
 export interface ZipInputEntry {
   path: string;
@@ -50,10 +51,13 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
 export function createZipArchive(entries: readonly ZipInputEntry[]): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
+  const seen = new Set<string>();
   let offset = 0;
 
   for (const entry of entries) {
     const name = normalizeEntryPath(entry.path);
+    if (seen.has(name)) throw new Error(`Duplicate ZIP entry path: ${name}`);
+    seen.add(name);
     const nameBuf = Buffer.from(name, 'utf8');
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
     const checksum = crc32(raw);
@@ -115,51 +119,6 @@ export function createZipArchive(entries: readonly ZipInputEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
-export function readZipArchive(zipBuffer: Buffer): Map<string, Buffer> {
-  let eocdOffset = -1;
-  for (let i = zipBuffer.length - 22; i >= Math.max(0, zipBuffer.length - 65557); i--) {
-    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  if (eocdOffset < 0) throw new Error('Invalid ZIP archive: EOCD not found.');
-
-  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
-  const centralOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
-  const result = new Map<string, Buffer>();
-  let cursor = centralOffset;
-
-  for (let i = 0; i < totalEntries; i++) {
-    if (zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error(`Invalid ZIP central directory header at offset ${cursor}`);
-    }
-    const method = zipBuffer.readUInt16LE(cursor + 10);
-    const expectedCrc = zipBuffer.readUInt32LE(cursor + 16);
-    const compressedSize = zipBuffer.readUInt32LE(cursor + 20);
-    const nameLen = zipBuffer.readUInt16LE(cursor + 28);
-    const extraLen = zipBuffer.readUInt16LE(cursor + 30);
-    const commentLen = zipBuffer.readUInt16LE(cursor + 32);
-    const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42);
-    const name = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
-    cursor += 46 + nameLen + extraLen + commentLen;
-
-    if (zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
-      throw new Error(`Invalid ZIP local file header for ${name}`);
-    }
-    const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
-    const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const compressed = zipBuffer.subarray(dataStart, dataStart + compressedSize);
-    const data = method === 0
-      ? Buffer.from(compressed)
-      : method === 8
-        ? zlib.inflateRawSync(compressed)
-        : (() => { throw new Error(`Unsupported ZIP compression method ${method} for ${name}`); })();
-    if (crc32(data) !== expectedCrc) {
-      throw new Error(`CRC-32 mismatch for ZIP entry ${name}`);
-    }
-    result.set(name, data);
-  }
-  return result;
+export function readZipArchive(zipBuffer: Buffer | Uint8Array): Map<string, Buffer> {
+  return readZipBuffer(zipBuffer);
 }

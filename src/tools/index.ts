@@ -12,6 +12,7 @@ export interface CodingToolOptions {
   undoStack?: UndoStack;
   onFileDiff?: (record: FileEditDiffRecord) => void;
   onWorkspaceMutated?: () => void;
+  getCacheVersion?: () => number;
 }
 
 export function createCodingTools(

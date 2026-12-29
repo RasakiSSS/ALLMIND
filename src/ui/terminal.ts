@@ -139,7 +139,13 @@ export class TerminalRenderer {
         this.status(formatToolDispatch(name, (data.args ?? {}) as Record<string, unknown>, this.useColor));
         break;
       case 'TOOL_DONE':
-        this.status(formatToolDone(name, data.ok !== false, Number(data.durationMs ?? 0), this.useColor));
+        this.status(formatToolDone(
+          name,
+          data.ok !== false,
+          Number(data.durationMs ?? 0),
+          this.useColor,
+          typeof data.dedupMode === 'string' ? data.dedupMode : undefined,
+        ));
         break;
       case 'TOOL_BLOCKED_STALE_WRITE':
         this.status('⚠ Stale write blocked by epoch guard');

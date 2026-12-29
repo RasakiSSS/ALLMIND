@@ -75,10 +75,13 @@ export function registerFsTools(
     return stats;
   }
 
+  const readCacheVersion = options.getCacheVersion ? { cacheVersion: options.getCacheVersion } : {};
+
   registry.register({
     name: 'list_dir',
     description: 'List workspace files and directories.',
     effect: 'read',
+    ...readCacheVersion,
     parametersSchema: schema({ path: { type: 'string' }, maxDepth: { type: 'number' }, includeHidden: { type: 'boolean' } }),
     execute: async (args) => {
       const rawPath = stringArg(args.path, '.');
@@ -122,6 +125,7 @@ export function registerFsTools(
     name: 'read_file',
     description: 'Read numbered lines from a text file.',
     effect: 'read',
+    ...readCacheVersion,
     parametersSchema: schema({ path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } }, ['path']),
     execute: async (args) => {
       const target = await policy.resolvePath(stringArg(args.path), 'read');
@@ -151,6 +155,7 @@ export function registerFsTools(
     name: 'search_files',
     description: 'Search text files recursively.',
     effect: 'read',
+    ...readCacheVersion,
     parametersSchema: schema({
       pattern: { type: 'string' }, path: { type: 'string' }, isRegex: { type: 'boolean' },
       caseSensitive: { type: 'boolean' }, filePattern: { type: 'string' }, maxResults: { type: 'number' },

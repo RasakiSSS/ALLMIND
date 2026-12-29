@@ -4,14 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LLMInferInput, LLMProvider } from 'flux-mind';
 import { PassThrough } from 'node:stream';
-import { createLLMProvider, ToolRegistry } from 'flux-mind';
+import { createLLMProvider, encodeSessionArchiveZip, ToolRegistry } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { parseConfigToml, serializeConfigToml } from './config/toml.js';
 import { fetchProviderModels } from './config/models.js';
 import { ApprovalBroker, extractCommandPrefix, isHighRiskOrOutsideShellCommand, isSafeReadOnlyShellCommand } from './security/approvals.js';
 import { SessionStore } from './session/store.js';
 import { createCodingTools } from './tools/index.js';
-import { normalizePermissionMode, type ApprovalRequest, type ApprovalDecision } from './types.js';
+import { ALLMIND_VERSION, normalizePermissionMode, type ApprovalRequest, type ApprovalDecision } from './types.js';
 import { handleSlashCommand, Studio } from './ui/commands.js';
 import { applyCompletion, completeSlashCommand, extractAtMentionToken, formatFileMention } from './ui/completer.js';
 import { formatDiffCard, formatToolDispatch, formatToolDone } from './ui/diff-view.js';
@@ -30,7 +30,8 @@ import { formatTelemetryCard, formatTelemetryStrip } from './telemetry/format.js
 import { formatLogoBanner, renderMarkdown } from './ui/markdown.js';
 import { buildDepthPicker, buildEffortPicker, buildModePicker, SelectPicker, StepWizard } from './ui/picker.js';
 import { FluxInspectorState, formatEnginePulseStrip, renderInspectorDrawer } from './ui/inspector.js';
-import { readZipArchive } from './utils/zip.js';
+import { decodeSessionZipBuffer, renderOfflineArchiveInspection } from './session/import.js';
+import { createZipArchive, readZipArchive } from './utils/zip.js';
 
 let passed = 0;
 async function check(name: string, test: () => Promise<void> | void): Promise<void> {
@@ -640,7 +641,8 @@ stream = true
     assert.deepEqual(completeSlashCommand('/pe').map(spec => spec.name), ['/permissions']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
-    assert.equal(completeSlashCommand('/').length, 27);
+    assert.equal(completeSlashCommand('/').length, 28);
+    assert.deepEqual(completeSlashCommand('/im').map(c => c.name), ['/import']);
     assert.deepEqual(completeSlashCommand('/de').map(spec => spec.name), ['/depth']);
     assert.deepEqual(completeSlashCommand('/ki').map(spec => spec.name), ['/kill']);
     assert.deepEqual(completeSlashCommand('/in').map(spec => spec.name), ['/inspect']);
@@ -740,11 +742,18 @@ stream = true
       controller.abort();
       await assert.rejects(pending, /abort/i);
       assert.match(transcript, /Approve run_shell/);
-      assert.match(transcript, /ALLMIND v0.4.0/);
+      assert.ok(transcript.includes(`ALLMIND v${ALLMIND_VERSION}`));
+      await session.submit('populate inspector');
+      await session.engine.waitForQuiescence(5000);
       tui.composer.clear(); // Clear '/workspace ' from composer
       input.write('\x07'); // Ctrl+G opens Flux Inspector
       assert.equal(tui.inspector.open, true);
       assert.equal(tui.inspector.tab, 'topo');
+      const inspectorApproval = session.approvals.requestApproval(request);
+      assert.ok(transcript.includes('T1'));
+      input.write('/stop\r');
+      assert.equal(tui.inspector.tab, 'topo');
+      assert.equal(await inspectorApproval, 'deny');
       input.write('\x1b[C'); // Right arrow -> node tab
       assert.equal(tui.inspector.tab, 'node');
       input.write('\x14'); // Ctrl+T -> stats tab
@@ -802,6 +811,18 @@ stream = true
   });
 
   await check('CLI argument parsing', () => {
+    for (const command of ['import', 'inspect']) {
+      const parsed = parseCliArgs([command, 'test.zip', '--json']);
+      assert.equal(parsed.command, command);
+      assert.equal(parsed.archivePath, 'test.zip');
+      assert.equal(parsed.json, true);
+      assert.throws(() => parseCliArgs([command, 'a', 'b']), /Unexpected argument/);
+    }
+    for (const tab of ['topo', 'node', 'board', 'stats']) {
+      assert.equal(parseCliArgs(['inspect', '--tab', tab, 'test.zip']).inspectTab, tab);
+    }
+    assert.throws(() => parseCliArgs(['inspect', 'test.zip', '--tab', 'bad']), /Invalid --tab/);
+    assert.throws(() => parseCliArgs(['inspect', '-p', 'test.zip']), /Unexpected argument/);
     assert.equal(parseCliArgs(['exec', 'run']).mode, 'workspace-write');
     assert.equal(parseCliArgs(['-p', 'run', '--mode', 'ask']).mode, 'ask');
     assert.equal(parseCliArgs(['-c']).continueLatest, true);
@@ -1036,6 +1057,293 @@ stream = true
     }
   });
 
+  await check('Read cache hits, disk mutations, undo and permission changes within one relay chain', async () => {
+    const file = 'cached.txt';
+    await fs.writeFile(path.join(root, file), 'before-edit');
+    await fs.writeFile(path.join(outside, 'secret.txt'), 'private-value');
+    const read = tool('read_file', { path: file });
+    const secret = tool('read_file', { path: '../outside/secret.txt' });
+    const calls = [
+      read, read,
+      tool('edit_file', { path: file, oldText: 'before-edit', newText: 'after-edit' }), read,
+      tool('write_file', { path: file, content: 'after-write', overwrite: true }), read,
+      tool('run_shell', { command: process.platform === 'win32'
+        ? "[IO.File]::WriteAllText((Join-Path $PWD 'cached.txt'), 'after-shell')"
+        : 'echo after-shell > cached.txt' }), read,
+      read, secret, secret,
+    ];
+    const reads: string[] = [];
+    const versions: number[] = [];
+    const dedups: unknown[] = [];
+    let rendered = '';
+    const renderer = new TerminalRenderer();
+    renderer.setSink(chunk => { rendered += chunk; });
+    let index = 0;
+    const provider = scriptedProvider(async ({ packet }) => {
+      const completed = packet.incomingRelay?.completedTools[0];
+      if (completed?.toolName === 'read_file') {
+        const entry = session.engine.exportBlackboard().entries.find(e => e.id === completed.boardEntryId);
+        reads.push(entry?.content ?? '');
+      }
+      if (index === 8) await session.undo();
+      if (index === 10) session.setMode('workspace-write');
+      versions.push(session.workspace.mutationVersion);
+      const next = calls[index++] ?? tool('surface', { message: 'cache checked', urgency: 'final' });
+      return { content: '', toolCalls: [next] };
+    });
+    const session = await createAllmindSession({
+      workspaceRoot: root, homeDir: path.join(temp, 'cache'), provider, mode: 'full-access',
+      toolDedupTtlMs: 60_000,
+      onTrace(event) {
+        if (event.type === 'TOOL_DEDUP') dedups.push(event.data?.kind);
+        renderer.onTrace(event);
+      },
+    });
+    try {
+      await session.submit('read and mutate');
+      await session.engine.waitForQuiescence(10000);
+      assert.deepEqual(dedups, ['dedup_cache']);
+      assert.match(rendered, /\(cached\)/);
+      assert.equal(session.getGraphSnapshot().nodes.T2?.tools[0]?.dedupMode, 'cache_hit');
+      assert.deepEqual(versions.slice(0, 11).map(v => v - versions[0]!), [0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5]);
+      const expected = ['before-edit', 'before-edit', 'after-edit', 'after-write', 'after-shell',
+        'after-edit', 'private-value', 'outside workspace'];
+      assert.equal(reads.length, expected.length);
+      expected.forEach((value, i) => assert.ok(reads[i]?.includes(value), JSON.stringify(reads)));
+      assert.doesNotMatch(reads.at(-1)!, /private-value/);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  await check('ZIP reader rejects traversal in both local and central entry names', () => {
+    const bytes = createZipArchive([{ path: 'xx/escape.txt', data: 'unsafe' }]);
+    const invalid = Buffer.from(bytes.toString('latin1').replaceAll('xx/escape.txt', '../escape.txt'), 'latin1');
+    assert.throws(() => readZipArchive(invalid), /path|unsafe|invalid/i);
+  });
+
+  await check('Native provider selection, probe relays, telemetry and constrained thoughts', async () => {
+    const previous = globalThis.fetch;
+    const requests: Array<{ model: string; max_tokens: number; tools: Array<{ function: { name: string } }> }> = [];
+    const starts = new Map<string, unknown>();
+    const resolved: string[] = [];
+    let childRole: string | undefined = 'probe';
+    const session = await createAllmindSession({
+      workspaceRoot: root, homeDir: path.join(temp, 'routing'), protocol: 'openai-chat',
+      apiKey: 'offline', stream: false, model: 'main', probeModel: 'probe', maxConcurrency: 1,
+      resolveProvider(packet) { resolved.push(packet.id); return undefined; },
+      onTrace(event) {
+        if (event.type === 'THOUGHT_START') starts.set(event.thoughtId!, event.data?.provider);
+      },
+    });
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+      const call = (name: string, args: object) => ({
+        id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) },
+      });
+      const first = requests.filter(request => request.model === body.model).length === 1;
+      const tool_calls = body.max_tokens === 256
+        ? [call('surface', { message: 'forbidden', urgency: 'final' }), call('write_file', { path: 'forbidden.txt', content: 'no' })]
+        : first && body.model === 'main'
+          ? [call('spawn', { focusPrompt: 'probe files', role: childRole }), call('list_dir', { path: '.' })]
+          : first ? [call('read_file', { path: 'example.ts' })]
+          : body.model === 'main' ? [call('surface', { message: 'done', urgency: 'final' })] : [];
+      return Response.json({ choices: [{ message: { content: '', tool_calls } }] });
+    };
+    try {
+      await session.submit('route two branches');
+      await session.engine.waitForQuiescence(5000);
+      const graph = session.getGraphSnapshot();
+      const nodes = Object.values(graph.nodes);
+      assert.equal(nodes.length, 4, JSON.stringify([...starts]));
+      assert.equal(graph.nodes.T1?.parentId, null);
+      assert.ok(nodes.some(n => n.relayFromThoughtId === 'T1' && n.parentId === 'T1'));
+      assert.ok(nodes.some(n => n.role === 'probe' && n.originKind === 'spawn'));
+      assert.ok(nodes.some(n => n.role === 'probe' && n.originKind === 'tool_relay'));
+      const prefix = session.getActiveConfig().providerName + '/';
+      for (const node of nodes) {
+        const model = node.role === 'probe' ? 'probe' : 'main';
+        assert.ok(resolved.includes(node.id));
+        assert.equal(starts.get(node.id), prefix + model);
+        assert.equal(node.provider, prefix + model);
+        assert.equal(node.steps[0]?.model, model);
+      }
+      const constraints = { allowSurface: false, allowedTools: ['read_file'], maxTokens: 256 };
+      const packet = session.engine.spawnThought({ focusPrompt: 'bounded', role: 'probe', constraints });
+      assert.ok(packet);
+      await session.engine.waitForQuiescence(5000);
+      const request = requests.find(r => r.max_tokens === 256);
+      assert.equal(request?.model, 'probe');
+      const names = request.tools.map(t => t.function.name);
+      assert.ok(names.includes('read_file') && !names.includes('surface') && !names.includes('write_file'));
+      const archive = session.engine.exportSession();
+      assert.ok(archive.disallowedSurfaces?.some(s => s.thoughtId === packet.id));
+      assert.ok(!archive.surfaces.passed.some(s => s.message === 'forbidden'));
+      await assert.rejects(fs.stat(path.join(root, 'forbidden.txt')), /ENOENT/);
+      const updated = session.getGraphSnapshot();
+      assert.deepEqual(updated.nodes[packet.id]?.constraints, constraints);
+      assert.equal(session.getTelemetry().lastCall?.model, 'probe');
+      const state = new FluxInspectorState();
+      state.openTab('node');
+      state.selectedNodeId = packet.id;
+      const { text } = renderInspectorDrawer({
+        state, graph: updated, snapshot: session.getEngineSnapshot(), telemetry: session.getTelemetry(),
+        width: 150, maxRows: 14, useColor: false,
+      });
+      for (const part of ['Provider: ' + prefix + 'probe', 'no-surface', 'tools:[read_file]', 'maxTok:256']) {
+        assert.ok(text.includes(part), text);
+      }
+      const zip = await session.exportSession('routing.zip');
+      const restored = decodeSessionZipBuffer(await fs.readFile(zip.zipPath)).record.graph!.nodes[packet.id]!;
+      assert.deepEqual(restored.constraints, constraints);
+      assert.equal(restored.provider, prefix + 'probe');
+
+      // A spawned child without an explicit role also keeps its model on relay.
+      session.reset();
+      requests.length = 0;
+      childRole = undefined;
+      await session.submit('route an unlabelled child');
+      await session.engine.waitForQuiescence(5000);
+      const branches = Object.values(session.getGraphSnapshot().nodes);
+      const child = branches.find(n => n.originKind === 'spawn');
+      assert.ok(child && !child.role);
+      assert.equal(child.provider, prefix + 'probe');
+      assert.equal(branches.find(n => n.relayFromThoughtId === child.id)?.provider, prefix + 'probe');
+    } finally {
+      globalThis.fetch = previous;
+      session.dispose();
+    }
+  });
+
+  await check('Resume and /depth preserve T1 through T3, dispatch counters and surfaces', async () => {
+    const homeDir = path.join(temp, 'continuity');
+    const provider = scriptedProvider(async ({ packet }) => ({
+      content: '',
+      toolCalls: [packet.id === 'T1' || packet.id === 'T2' || !packet.incomingRelay
+        ? tool('list_dir', { path: '.' })
+        : tool('surface', { message: 'answer ' + packet.id, urgency: 'final' })],
+    }));
+    const session = await createAllmindSession({ homeDir, workspaceRoot: root, provider });
+    try {
+      await session.submit('start');
+      await session.engine.waitForQuiescence(5000);
+      const saved = session.saveSession();
+      const original = JSON.parse(JSON.stringify(saved.graph!.nodes.T1));
+      assert.deepEqual(saved.graph?.nodeOrder, ['T1', 'T2', 'T3']);
+      const rootId = session.engine.getStatus().rootIntentId;
+      const out = new PassThrough();
+      const ctx = { session, renderer: new TerminalRenderer(out, out), studio: new Studio(), exit() {} };
+      for (const [i, action] of ['resume', 'depth'].entries()) {
+        if (!i) assert.ok(session.resumeSession(saved.id));
+        else await handleSlashCommand('/depth standard', ctx);
+        const restored = session.engine.exportSession();
+        assert.equal(restored.session.rootIntentId, rootId);
+        assert.equal(restored.counters?.thoughtSeq, 3 + i * 2);
+        assert.equal(restored.counters?.dispatchSeq, 2 + i);
+        assert.equal(restored.surfaces.passed.length, 1 + i);
+        assert.equal((await session.submit('continue after ' + action)).kind, 'injected');
+        await session.engine.waitForQuiescence(5000);
+        const graph = session.getGraphSnapshot();
+        assert.equal(graph.nodeOrder[3 + i * 2], 'T' + (4 + i * 2));
+        assert.deepEqual(JSON.parse(JSON.stringify(graph.nodes.T1)), original);
+      }
+    } finally {
+      session.dispose();
+    }
+  });
+
+  await check('ALLMIND and Flux Studio ZIP round trips, duplicate IDs, offline tabs and follow-up', async () => {
+    const homeDir = path.join(temp, 'round-trip');
+    const provider = scriptedProvider(async ({ packet }) => ({
+      content: 'step ' + packet.id,
+      toolCalls: packet.id === 'T1' ? [
+        tool('write_board', { entryType: 'fact', content: 'temporary fact' }),
+        tool('write_file', { path: 'round-trip.txt', content: 'zip data' }),
+      ] : [tool('surface', { message: 'answer ' + packet.id, urgency: 'final' })],
+    }));
+    const opts = { homeDir, workspaceRoot: root, provider };
+    const source = await createAllmindSession(opts);
+    const target = await createAllmindSession(opts);
+    const output = new PassThrough();
+    let log = '';
+    output.on('data', chunk => { log += chunk.toString(); });
+    const ctx = { session: target, renderer: new TerminalRenderer(output, output), studio: new Studio(), exit() {} };
+    try {
+      await source.submit('make a diff');
+      await source.engine.waitForQuiescence(5000);
+      const fact = source.engine.exportBlackboard().entries.find(e => e.type === 'fact')!;
+      assert.ok(source.supersedeBlackboardEntry(fact.id).ok);
+      const zip = await source.exportSession('with spaces.zip');
+      const original = JSON.parse(JSON.stringify(source.getSessionRecord()));
+      const decoded = decodeSessionZipBuffer(await fs.readFile(zip.zipPath));
+      assert.equal(decoded.format, 'allmind-session-archive');
+      assert.deepEqual(decoded.record.turns, original.turns);
+      assert.deepEqual(decoded.record.blackboard, original.blackboard);
+      assert.deepEqual(decoded.record.telemetry, original.telemetry);
+      assert.deepEqual(decoded.record.graph?.nodeOrder, ['T1', 'T2']);
+      assert.deepEqual(decoded.record.graph?.boardEvents, original.graph.boardEvents);
+      for (const node of Object.values(decoded.record.graph!.nodes)) {
+        const id = node.id;
+        assert.ok(node.messagesSnapshot?.length && node.steps.length);
+        assert.deepEqual(node.messagesSnapshot, original.graph.nodes[id].messagesSnapshot);
+        assert.deepEqual(node.steps, original.graph.nodes[id].steps);
+        assert.deepEqual(node.tools, original.graph.nodes[id].tools);
+        assert.deepEqual(node.surfaces, original.graph.nodes[id].surfaces);
+      }
+      assert.ok(decoded.record.graph?.nodes.T1?.tools.length);
+      await handleSlashCommand('/import with spaces.zip', ctx);
+      const imported = target.getSessionRecord();
+      assert.ok(log.includes(decoded.format), log);
+      assert.match(imported.id, new RegExp('^' + original.id + '-[a-f0-9]{4}$'));
+      assert.equal(target.engine.exportSession().session.id, imported.id);
+      assert.deepEqual(target.getRecentDiffs(), source.getRecentDiffs());
+      assert.equal(target.getRecentDiffs().length, 1);
+      assert.deepEqual(imported.turns, original.turns);
+      assert.deepEqual(JSON.parse(JSON.stringify(target.engine.exportBlackboard())), original.blackboard);
+      assert.ok(imported.blackboard.supersededIds.includes(fact.id));
+      assert.deepEqual(JSON.parse(JSON.stringify(target.getTelemetry())), original.telemetry);
+      assert.deepEqual(target.getGraphSnapshot().nodes.T1?.steps, original.graph.nodes.T1.steps);
+      assert.equal((await target.submit('continue after import')).kind, 'injected');
+      await target.engine.waitForQuiescence(5000);
+      assert.equal(target.getGraphSnapshot().nodeOrder[zip.nodeCount], 'T' + (zip.nodeCount + 1));
+      assert.deepEqual(new SessionStore(opts).loadSession(root, original.id), original);
+
+      const native = source.engine.exportSession({ id: 'studio-native', title: 'Native' });
+      const bytes = encodeSessionArchiveZip(native);
+      const file = path.join(temp, 'studio.zip');
+      await fs.writeFile(file, bytes);
+      const studio = decodeSessionZipBuffer(bytes);
+      assert.equal(studio.format, 'flux-mind-session-archive');
+      for (const [tab, pattern] of [
+        ['topo', /T1/], ['node', /Node T/], ['board', /Blackboard/], ['stats', /能量账本/],
+      ] as const) {
+        assert.match(renderOfflineArchiveInspection(studio, { tab, width: 110, maxRows: 20 }), pattern);
+      }
+      await handleSlashCommand('/import ' + file, ctx);
+      assert.ok(log.includes(studio.format), log);
+      assert.equal(target.getSessionRecord().id, 'studio-native');
+      assert.equal(target.getTelemetry().generationCount, 0);
+      assert.deepEqual(target.getGraphSnapshot().nodeOrder, ['T1', 'T2']);
+      assert.equal(target.getGraphSnapshot().nodes.T2?.relayFromThoughtId, 'T1');
+      assert.deepEqual(target.getSessionRecord().turns.map(t => t.text), ['make a diff', 'answer T2']);
+      assert.deepEqual(JSON.parse(JSON.stringify(target.engine.exportBlackboard())), original.blackboard);
+      // CLI imports have no active provider and use the archive's fallback name.
+      assert.equal(studio.record.provider, 'flux-mind');
+      new SessionStore(opts).saveSession({ ...studio.record, workspaceRoot: root, id: 'cli-native' });
+      const resumed = await createAllmindSession({ ...opts, resumeSessionId: 'cli-native' });
+      try {
+        assert.equal(resumed.getActiveConfig().providerName, source.getActiveConfig().providerName);
+        assert.equal(resumed.engine.exportSession().counters?.thoughtSeq, 2);
+      } finally {
+        resumed.dispose();
+      }
+    } finally {
+      target.dispose();
+      source.dispose();
+    }
+  });
+
   await check('Flux Inspector 4-tab drawer, manual blackboard surgery, /depth, /kill, and per-node .jsonl ZIP session export', async () => {
     const exportHome = path.join(temp, 'inspector-export');
     const multiNodeProvider = scriptedProvider(async (input) => {
@@ -1198,6 +1506,7 @@ stream = true
       assert.equal(killSession.getDepth(), 'standard'); // Persisted from previous session!
       await killSession.submit('hang until killed');
       await blockedEntered;
+      await assert.rejects(killSession.importSession('missing.zip'), /Use \/stop before importing/);
       const out = new PassThrough();
       const ctx = { session: killSession, renderer: new TerminalRenderer(out, out, false, false, false), studio: new Studio(), exit() {} };
       await handleSlashCommand(`/kill ${blockedThoughtId} test_cancel`, ctx);

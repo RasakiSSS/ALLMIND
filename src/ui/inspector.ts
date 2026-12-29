@@ -310,11 +310,19 @@ export function renderInspectorDrawer(input: RenderInspectorInput): RenderInspec
     } else {
       const energyStr = node.unlimitedEnergy ? '⚡∞' : (node.energy !== undefined ? `⚡${Math.round(node.energy)}` : '');
       const prio = node.priority ? ` · ${node.priority}` : '';
-      const line1 = `Node ${node.id}${node.isMainline ? ' ★' : ''}${nodeTag(node)} │ ${node.status} │ Parent: ${node.parentId ?? '-'} │ Depth: ${node.relayDepth ?? 0}${prio} │ E${node.latestEpoch} ${energyStr}`;
+      const provider = node.provider ? ` │ Provider: ${node.provider}` : '';
+      const limits = node.constraints;
+      const constraints = [
+        limits?.allowSurface === false && 'no-surface',
+        limits?.allowedTools && `tools:[${limits.allowedTools.join(',')}]`,
+        limits?.maxTokens !== undefined && `maxTok:${limits.maxTokens}`,
+        limits?.maxSliceEntries !== undefined && `maxSlice:${limits.maxSliceEntries}`,
+      ].filter(Boolean).join(' ');
+      const line1 = `Node ${node.id}${node.isMainline ? ' ★' : ''}${nodeTag(node)} │ ${node.status}${provider} │ Parent: ${node.parentId ?? '-'} │ Depth: ${node.relayDepth ?? 0}${prio} │ E${node.latestEpoch} ${energyStr}`;
       const relayNote = node.relayFromThoughtId
         ? ` │ Relay <- ${node.relayFromThoughtId}${node.completedRelayTools?.length ? ` (${node.completedRelayTools.join(', ')})` : ''}`
         : '';
-      const line2 = `Focus: ${node.focusPrompt || '(none)'}${relayNote}${node.contextTags.length ? ` │ Tags: [${node.contextTags.join(', ')}]` : ''}`;
+      const line2 = `${constraints ? constraints + ' │ ' : ''}Focus: ${node.focusPrompt || '(none)'}${relayNote}${node.contextTags.length ? ` │ Tags: [${node.contextTags.join(', ')}]` : ''}`;
       const cachePct = node.totalInputTokens > 0
         ? ` (${(node.totalCachedInputTokens / node.totalInputTokens * 100).toFixed(0)}% cache)`
         : '';

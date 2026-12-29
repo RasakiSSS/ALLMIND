@@ -276,6 +276,14 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
         show(`Exported session (${exported.nodeCount} nodes, ${(exported.byteLength / 1024).toFixed(1)} KB) -> ${exported.zipPath}`);
         break;
       }
+      case '/import': {
+        if (!value) throw new Error('Usage: /import <path.zip>');
+        const imported = await session.importSession(value);
+        renderer.reset();
+        studio.attach(session);
+        show(`Imported ${imported.format} (${imported.nodeCount} nodes, ${imported.boardEntryCount} board entries, epoch ${imported.record.blackboard.epoch}) as ${imported.record.id}`);
+        break;
+      }
       case '/context': {
         if (value) {
           const match = /^([\d.]+)(k|m)?$/i.exec(value.trim());
@@ -338,6 +346,7 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
             snapshot: session.getEngineSnapshot(),
             graph: session.getGraphSnapshot(),
             telemetry: session.getTelemetry(),
+            depth: session.getDepth(),
             width: Math.max(60, (process.stdout.columns ?? 84) - 2),
             maxRows: 16,
             useColor: renderer.useColor,

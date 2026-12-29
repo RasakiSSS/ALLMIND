@@ -4,6 +4,7 @@ import type {
   LLMInferOutput,
   SpawnPriority,
   SurfaceOutput,
+  ThoughtConstraints,
   TraceEvent,
 } from 'flux-mind';
 import type {
@@ -104,6 +105,10 @@ export class SessionGraphRecorder {
     return node;
   }
 
+  providerForThought(id: string): string | undefined {
+    return this.nodes.get(id)?.provider;
+  }
+
   private inferMainline(parentId: string | null, relayFromThoughtId?: string): boolean {
     if (parentId === null) return true;
     if (relayFromThoughtId) {
@@ -112,7 +117,7 @@ export class SessionGraphRecorder {
     return false;
   }
 
-  onInferStart(input: LLMInferInput, _model: string): void {
+  onInferStart(input: LLMInferInput, _model: string, providerLabel?: string): void {
     const packet = input.packet;
     const existing = this.nodes.get(packet.id);
     const relay = packet.incomingRelay;
@@ -127,6 +132,8 @@ export class SessionGraphRecorder {
             : 'spawn';
     const node = this.ensureNode(packet.id, {
       role: packet.role ?? existing?.role,
+      provider: providerLabel ?? existing?.provider,
+      constraints: packet.constraints ? structuredClone(packet.constraints) : existing?.constraints,
       originKind,
       priority: packet.priority ?? existing?.priority,
       relayDepth: packet.relayDepth ?? existing?.relayDepth ?? 0,
@@ -210,31 +217,68 @@ export class SessionGraphRecorder {
     switch (event.type) {
       case 'THOUGHT_START':
       case 'THOUGHT_SPAWN': {
-        const targetId = thoughtId ?? (typeof data.childId === 'string' ? data.childId : undefined);
+        const targetId = event.type === 'THOUGHT_SPAWN'
+          ? ((typeof data.childId === 'string' ? data.childId : undefined) ?? thoughtId)
+          : (thoughtId ?? (typeof data.childId === 'string' ? data.childId : undefined));
         if (!targetId) break;
         const parentId = event.parentId ?? (typeof data.parentId === 'string' ? data.parentId : null);
         const existing = this.nodes.get(targetId);
         const role = typeof data.role === 'string' ? data.role : existing?.role;
-        const originKind: RecordedFiberNode['originKind'] = existing?.originKind
-          ?? (parentId?.startsWith('resonance:')
-            ? 'resonance'
-            : role === 'review'
-              ? 'review'
-              : parentId === null
-                ? 'root'
-                : 'spawn');
+        const rawRelay = data.incomingRelay && typeof data.incomingRelay === 'object'
+          ? data.incomingRelay as {
+            fromThoughtId?: string;
+            onResultFocus?: string;
+            completedTools?: Array<{ toolName?: string }>;
+          }
+          : undefined;
+        const relayFromThoughtId = typeof rawRelay?.fromThoughtId === 'string'
+          ? rawRelay.fromThoughtId
+          : existing?.relayFromThoughtId;
+        const onResultFocus = typeof rawRelay?.onResultFocus === 'string'
+          ? rawRelay.onResultFocus
+          : existing?.onResultFocus;
+        const completedRelayTools = Array.isArray(rawRelay?.completedTools)
+          ? rawRelay.completedTools.map(tool => tool?.toolName).filter((name): name is string => typeof name === 'string')
+          : existing?.completedRelayTools;
+        const originKind: RecordedFiberNode['originKind'] = rawRelay
+          ? 'tool_relay'
+          : existing?.originKind
+            ?? (parentId?.startsWith('resonance:')
+              ? 'resonance'
+              : role === 'review'
+                ? 'review'
+                : parentId === null
+                  ? 'root'
+                  : 'spawn');
+        const contextTags = Array.isArray(data.contextTags)
+          ? data.contextTags.filter((tag): tag is string => typeof tag === 'string')
+          : existing?.contextTags;
         this.ensureNode(targetId, {
           parentId,
           originKind,
-          isMainline: existing ? existing.isMainline : this.inferMainline(parentId),
+          isMainline: existing ? existing.isMainline : this.inferMainline(parentId, relayFromThoughtId),
           role,
+          provider: typeof data.provider === 'string' ? data.provider : existing?.provider,
+          constraints: data.constraints && typeof data.constraints === 'object'
+            ? structuredClone(data.constraints as ThoughtConstraints)
+            : existing?.constraints,
           priority: parsePriority(data.priority) ?? existing?.priority,
           relayDepth: typeof data.relayDepth === 'number' ? data.relayDepth : existing?.relayDepth,
+          relayFromThoughtId,
+          onResultFocus,
+          completedRelayTools,
+          rootIntentId: typeof data.rootIntentId === 'string' ? data.rootIntentId : existing?.rootIntentId,
+          contextTags,
           focusPrompt: typeof data.focusPrompt === 'string' ? data.focusPrompt : existing?.focusPrompt,
-          baseEpoch: existing ? existing.baseEpoch : event.epoch,
+          baseEpoch: existing ? existing.baseEpoch : (typeof data.baseEpoch === 'number' ? data.baseEpoch : event.epoch),
           latestEpoch: event.epoch,
+          initialEnergy: existing?.initialEnergy ?? (typeof data.allocatedEnergy === 'number' ? data.allocatedEnergy : event.energy),
           energy: typeof data.allocatedEnergy === 'number' ? data.allocatedEnergy : event.energy,
-          status: event.type === 'THOUGHT_SPAWN' ? 'queued' : 'running',
+          unlimitedEnergy: typeof data.unlimitedEnergy === 'boolean' ? data.unlimitedEnergy : existing?.unlimitedEnergy,
+          stepsExecuted: event.type === 'THOUGHT_START'
+            ? Math.max(existing?.stepsExecuted ?? 0, 1)
+            : existing?.stepsExecuted,
+          status: event.type === 'THOUGHT_SPAWN' ? (existing?.status ?? 'queued') : 'running',
         });
         break;
       }
@@ -271,11 +315,21 @@ export class SessionGraphRecorder {
         const ok = event.type === 'TOOL_DEDUP' ? true : data.ok !== false;
         const durationMs = typeof data.durationMs === 'number' ? data.durationMs : undefined;
         const outputPreview = trimPreview(data.output ?? data.outputPreview ?? event.summary);
-        const dedupMode = typeof data.dedupMode === 'string' ? data.dedupMode : undefined;
+        const dedupMode = typeof data.dedupMode === 'string'
+          ? data.dedupMode
+          : data.kind === 'dedup_cache'
+            ? 'cache_hit'
+            : data.kind === 'dedup_inflight'
+              ? 'in_flight_coalesced'
+              : undefined;
+        const args = data.args && typeof data.args === 'object'
+          ? structuredClone(data.args as Record<string, unknown>)
+          : undefined;
         if (existing) {
           existing.ok = ok;
           existing.durationMs = durationMs;
           existing.outputPreview = outputPreview;
+          if (args && !existing.args) existing.args = args;
           if (dedupMode) existing.dedupMode = dedupMode;
         } else {
           node.tools.push({
@@ -283,6 +337,7 @@ export class SessionGraphRecorder {
             epoch: event.epoch,
             dispatchId,
             toolName,
+            ...(args ? { args } : {}),
             ok,
             durationMs,
             outputPreview,
@@ -424,6 +479,7 @@ export class SessionGraphRecorder {
       const relay = packet.incomingRelay;
       this.ensureNode(packet.id, {
         role: packet.role,
+        constraints: packet.constraints ? structuredClone(packet.constraints) : undefined,
         originKind: relay ? 'tool_relay' : (packet.parentId === null ? 'root' : 'spawn'),
         priority: packet.priority,
         relayDepth: packet.relayDepth ?? 0,
@@ -445,6 +501,7 @@ export class SessionGraphRecorder {
       const relay = packet.incomingRelay;
       this.ensureNode(packet.id, {
         role: packet.role,
+        constraints: packet.constraints ? structuredClone(packet.constraints) : undefined,
         originKind: relay ? 'tool_relay' : (packet.parentId === null ? 'root' : 'spawn'),
         priority: packet.priority,
         relayDepth: packet.relayDepth ?? 0,
