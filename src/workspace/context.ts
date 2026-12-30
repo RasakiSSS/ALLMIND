@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { hasImageHeader, isLikelyImagePath, MAX_IMAGES_PER_TURN } from '../media/image.js';
 import { resolveHomeDir } from '../config/store.js';
 import type { WorkspacePolicy } from '../security/policy.js';
 import type { WorkspaceInfo } from '../types.js';
@@ -162,18 +163,28 @@ export class WorkspaceContext {
 
   async expandAtFileMentions(input: string, policy: WorkspacePolicy) {
     const referencedFiles: string[] = [];
+    const imageFiles: Array<{ absPath: string; relPath: string }> = [];
     const blocks = [input];
     for (const match of input.matchAll(/(?:^|[\s(\[])@(?:"([^"\n]+)"|([^\s<>"'(),;\]]+))/g)) {
-      if (referencedFiles.length >= 5) break;
+      if (blocks.length > 5 && imageFiles.length >= MAX_IMAGES_PER_TURN) break;
       const token = match[1] ?? match[2]!.replace(/[.:!?]+$/, '');
       const target = await policy.resolvePath(token, 'read').catch(() => null);
       if (!target || referencedFiles.includes(target.relPath)) continue;
-      const content = await readText(target.absPath, 16 * 1024);
-      if (content === null) continue;
+      if (!(await fs.stat(target.absPath).catch(() => null))?.isFile()) continue;
+      const image = await hasImageHeader(target.absPath).catch(() => false);
+      const content = image ? null : await readText(target.absPath, 16 * 1024);
+      if (content === null) {
+        if ((image || isLikelyImagePath(target.absPath)) && imageFiles.length < MAX_IMAGES_PER_TURN) {
+          imageFiles.push(target);
+          referencedFiles.push(target.relPath);
+        }
+        continue;
+      }
+      if (blocks.length > 5) continue;
       referencedFiles.push(target.relPath);
       const name = target.relPath.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
       blocks.push(`<referenced_file path="${name}">\n${content}\n</referenced_file>`);
     }
-    return { expandedText: blocks.join('\n\n'), referencedFiles };
+    return { expandedText: blocks.join('\n\n'), referencedFiles, imageFiles };
   }
 }

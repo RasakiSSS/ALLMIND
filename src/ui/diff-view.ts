@@ -31,6 +31,9 @@ export function formatToolDispatch(toolName: string, args: Record<string, unknow
   const path = String(args.path ?? '.');
   let summary: string;
   switch (toolName) {
+    case 'view_asset':
+      summary = 'View asset ' + String(args.assetId ?? '');
+      break;
     case 'read_file':
       summary = `Read ${path}`;
       if (args.startLine || args.endLine) summary += ` (lines ${args.startLine ?? 1}–${args.endLine ?? 'end'})`;

@@ -5,8 +5,10 @@ import { ToolRegistry } from 'flux-mind';
 import { WorkspacePolicy } from '../security/policy.js';
 import { registerFsTools } from './fs-tools.js';
 import { registerShellTool } from './shell-tool.js';
+import type { AssetStore } from '../session/assets.js';
 
 export interface CodingToolOptions {
+  assetStore?: AssetStore;
   shellTimeoutMs?: number;
   approvals?: ApprovalBroker;
   undoStack?: UndoStack;

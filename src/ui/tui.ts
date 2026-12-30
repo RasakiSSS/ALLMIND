@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseDroppedImagePath } from '../media/image.js';
 import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { TraceEvent } from 'flux-mind';
@@ -5,7 +8,7 @@ import type { AllmindSession } from '../agent.js';
 import { ALLMIND_VERSION, parseDepthSetting, parseEffortSetting, type ApprovalDecision, type ApprovalRequest, type InspectorTab } from '../types.js';
 import { completeSlashCommand, extractAtMentionToken, formatFileMention } from './completer.js';
 import { ComposerState } from './composer.js';
-import { handleSlashCommand, Studio, warnMissingKey } from './commands.js';
+import { attachmentLabel, handleSlashCommand, Studio, warnMissingKey } from './commands.js';
 import { formatDiffCard, paint, plain } from './diff-view.js';
 import { FluxInspectorState, formatDepthShort, formatEnginePulseStrip, renderInspectorDrawer } from './inspector.js';
 import { TerminalRenderer } from './terminal.js';
@@ -91,6 +94,7 @@ export class AllmindTui {
   private complete?: () => void;
   private pendingTab = false;
   private discardPaste = false;
+  private pasteBuffer = '';
   readonly inspector = new FluxInspectorState();
   private lastInspectorNodeId?: string;
   private lastInspectorBoardId?: string;
@@ -232,7 +236,7 @@ export class AllmindTui {
     this.renderer.status(formatLogoBanner(process.stdout.columns ?? 80, this.renderer.useColor));
     this.renderer.status(paint(plain(lines.join('\n')), 36, this.renderer.useColor));
     warnMissingKey(this);
-    this.renderer.status('Enter send | Alt+Enter newline | / commands | @ files | Ctrl+G inspector | Ctrl+T stats | Ctrl+C stop/exit');
+    this.renderer.status('Enter send | Alt+Enter newline | Alt+V paste | / commands | @ files | Ctrl+G inspector | Ctrl+T stats | Ctrl+C stop/exit');
   }
 
   onTrace(event: TraceEvent): void {
@@ -308,6 +312,12 @@ export class AllmindTui {
     } else if (this.picker || this.wizard) {
       rows.push(...(this.picker?.renderRows(width, color) ?? this.wizard!.renderRows(width, color)));
     } else {
+      const staged = this.session.getStagedAssets();
+      if (staged.length) {
+        const labels = staged.map((item, index) => `[${index + 1}] ${attachmentLabel(item)}`);
+        rows.push(clip(`📎 ${labels.join('  ')}  · Alt+V paste · /attach clear`, width));
+        row++;
+      }
       const popup = Math.min(6, this.choices.length, Math.max(0, height - rows.length - 1));
       const limit = Math.max(1, Math.min(8, height - rows.length - popup));
       const view = composerRows(this.composer, width, limit);
@@ -426,9 +436,30 @@ export class AllmindTui {
     this.refreshChoices();
   }
 
+  private async pasteClipboardImage(): Promise<void> {
+    try {
+      const { staged, reason } = await this.session.stageClipboardImage();
+      this.renderer.status(plain(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard image.'));
+    } catch (error) {
+      this.renderer.status(plain(String(error)));
+    }
+    this.dirty = true;
+  }
+
+  private async stageDroppedImage(file: string): Promise<void> {
+    try {
+      this.renderer.status(plain('Attached ' + attachmentLabel(await this.session.stageImageFile(file))));
+    } catch (error) {
+      this.renderer.status(plain(String(error)));
+    }
+    this.dirty = true;
+  }
+
   async send(text: string): Promise<void> {
-    if (!text.trim() || this.closed) return;
-    if (!text.trimStart().startsWith('/')) this.renderer.status(formatUserTurn(text, [], this.renderer.useColor));
+    const labels = this.session.getStagedAssets().map(({ asset }) => plain(asset.label ?? asset.id));
+    if ((!text.trim() && !labels.length) || this.closed) return;
+    const displayText = text.trim() ? text : 'Inspect the attached image(s).';
+    if (!text.trimStart().startsWith('/')) this.renderer.status(formatUserTurn(displayText, [], this.renderer.useColor, labels));
     try {
       if (!await handleSlashCommand(text.trim(), {
         ...this,
@@ -468,6 +499,7 @@ export class AllmindTui {
     const state = this.composer;
     const name = key.name;
     if (name === 'paste-start') {
+      this.pasteBuffer = '';
       this.discardPaste = this.approvals.length > 0;
       if (this.wizard) { this.wizardPaste = ''; return; }
       state.startPaste();
@@ -480,13 +512,24 @@ export class AllmindTui {
         this.dirty = true;
         return;
       }
+      const dropped = !this.discardPaste && !state.buffer && parseDroppedImagePath(this.pasteBuffer);
+      const file = dropped && path.resolve(this.session.workspace.workspaceRoot, dropped);
+      let regular = false;
+      try {
+        regular = !!file && fs.existsSync(file) && fs.statSync(file).isFile();
+      } catch {
+        // An inaccessible path is still valid text.
+      }
+      if (file && regular) void this.stageDroppedImage(file);
+      else if (!this.discardPaste) state.insert(this.pasteBuffer.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
+      this.pasteBuffer = '';
       state.endPaste();
       this.discardPaste = false;
       this.refreshChoices();
       return;
     }
     if (state.pasting) {
-      if (!this.discardPaste && value) state.insert(value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
+      if (!this.discardPaste && value) this.pasteBuffer += value;
       return;
     }
     if (this.wizardPaste !== undefined) {
@@ -579,6 +622,10 @@ export class AllmindTui {
         }
       } else if (!step?.choices && value && !key.ctrl && !key.meta) this.wizard.setInput(this.wizard.value() + value);
       this.dirty = true;
+      return;
+    }
+    if (key.meta && name === 'v') {
+      void this.pasteClipboardImage();
       return;
     }
     if (key.ctrl && name === 'd' && !state.buffer) {

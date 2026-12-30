@@ -40,7 +40,8 @@ export function estimateMessagesTokens(
   for (const message of messages) {
     if (message.role === 'user' && Array.isArray(message.content)) {
       for (const part of message.content) {
-        if (part.type === 'image_url') total += 1_000;
+        if (part.type === 'image_url' || (part.type === 'asset_ref' && part.asset.kind === 'image')) total += 1_000;
+        else if (part.type === 'input_audio' || (part.type === 'asset_ref' && part.asset.kind === 'audio')) total += 500;
         else total += estimateTextTokens(JSON.stringify(withoutBase64(part)));
       }
       total += estimateTextTokens(message.role);

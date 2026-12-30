@@ -61,7 +61,8 @@ export function createZipArchive(entries: readonly ZipInputEntry[]): Buffer {
     const nameBuf = Buffer.from(name, 'utf8');
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
     const checksum = crc32(raw);
-    const deflated = zlib.deflateRawSync(raw, { level: 6 });
+    // Images are already encoded. Store them directly to bound decompression on import.
+    const deflated = name.startsWith('assets/') ? raw : zlib.deflateRawSync(raw, { level: 6 });
     const useDeflate = deflated.length < raw.length;
     const payload = useDeflate ? deflated : raw;
     const method = useDeflate ? 8 : 0;

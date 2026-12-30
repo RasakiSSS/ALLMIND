@@ -1,3 +1,5 @@
+import { formatByteSize } from '../media/image.js';
+import type { StoredAssetInfo } from '../session/assets.js';
 import { createFluxServer } from 'flux-mind';
 import type { FluxServerHandle, LLMProtocol } from 'flux-mind';
 import type { AllmindSession } from '../agent.js';
@@ -108,6 +110,10 @@ export function warnMissingKey({ session, renderer }: CommandContext): boolean {
   return true;
 }
 
+export function attachmentLabel({ asset }: StoredAssetInfo): string {
+  return `${asset.label ?? asset.id} (${formatByteSize(asset.byteLength ?? 0)})`;
+}
+
 export async function handleSlashCommand(text: string, ctx: CommandContext): Promise<boolean> {
   if (!text.startsWith('/')) return false;
   const { session, renderer, studio } = ctx;
@@ -121,6 +127,29 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
   };
   try {
     switch (command) {
+      case '/attach': {
+        if (!value) {
+          const staged = session.getStagedAssets();
+          show(staged.map(({ asset }, i) =>
+            `[${i + 1}] ${asset.label ?? asset.id} (${formatByteSize(asset.byteLength ?? 0)}, ${asset.id})`
+          ).join('\n') || 'No staged image attachments.');
+        } else if (value === 'clear') {
+          show(`Cleared ${session.clearStagedAssets()} image attachment(s).`);
+        } else if (args[0] === 'rm') {
+          const id = args[1];
+          const removed = session.removeStagedAsset(id && /^\d+$/.test(id) ? Number(id) : id);
+          show(removed ? 'Removed ' + attachmentLabel(removed) : 'No matching staged image attachment.');
+        } else {
+          const file = text.trim().slice(command.length).trim().replace(/^(['"])(.*)\1$/, '$2');
+          show('Attached ' + attachmentLabel(await session.stageImageFile(file)));
+        }
+        break;
+      }
+      case '/paste': {
+        const { staged, reason } = await session.stageClipboardImage();
+        show(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard image.');
+        break;
+      }
       case '/help':
         show(commandHelp());
         break;

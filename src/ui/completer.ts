@@ -11,6 +11,16 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: 'Show commands and shortcuts',
   },
   {
+    name: '/attach',
+    usage: '/attach [path|clear|rm <n>]',
+    description: 'Attach, list, or clear image attachments',
+  },
+  {
+    name: '/paste',
+    usage: '/paste',
+    description: 'Attach an image from the clipboard (Alt+V)',
+  },
+  {
     name: '/workspace',
     usage: '/workspace',
     description: 'Show Git and instruction files',

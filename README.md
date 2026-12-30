@@ -2,10 +2,15 @@
 
 Codex-style CLI coding agent powered by the [`flux-mind`](https://github.com/RasakiSSS/flux-mind) v3.0.0 single-step thought microkernel.
 
-Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines single-step peer thoughts, async tool relays, priority queue scheduling, per-turn depth budgets, version-guarded read caching, native provider routing, and Epoch-guarded writes with a modern CLI workflow: global `~/.allmind/config.toml` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & `off`-default reasoning-effort switching, automatic remote model discovery when `models` is empty, 4-tier permissions with interactive approvals & `/undo`, a 4-tab pure-CLI Flux Inspector, bidirectional per-node `.jsonl` `.zip` session export/import with offline inspection, and an anchored-bottom ANSI TUI.
+Built with zero extra runtime dependencies beyond `flux-mind`, ALLMIND combines single-step peer thoughts, async tool relays, priority queue scheduling, per-turn depth budgets, version-guarded read caching, native provider routing, and Epoch-guarded writes with a modern CLI workflow: global `~/.allmind/config.toml` configuration decoupled from target repositories, persistent workspace-scoped sessions, multi-protocol provider & `off`-default reasoning-effort switching, automatic remote model discovery when `models` is empty, 4-tier permissions with interactive approvals & `/undo`, native image multimodal input and active vision tools, a 4-tab pure-CLI Flux Inspector, bidirectional per-node `.jsonl` `.zip` session export/import with offline inspection, and an anchored-bottom ANSI TUI.
 
-## Highlights (v0.5.0)
+## Highlights (v0.6.0)
 
+- **Native Image Multimodal Support (Phase 1, Zero Extra Dependencies)**:
+  - **Four Unified Input Entrypoints**: Attach images (`PNG`, `JPEG`, `WebP`, `GIF` with magic-byte verification, header dimension extraction, 10 MB/image and 8 images / 24 MB per-turn guardrails) via `@image.png` mentions, dragging & dropping image files into the terminal, clipboard paste (`Alt+V` or `/paste`, native Windows PowerShell `-STA` clipboard image/file-drop support plus macOS/Linux tools), `/attach [path|clear|rm <n>]`, or repeatable CLI `-i` / `--image <path>` flags.
+  - **Content-Addressed `AssetStore` & Lazy Wire Hydration**: Images are deduplicated by SHA-256 under `~/.allmind/sessions/<bucket>/assets/` (`img_<12hex>.<ext>`), keeping `SessionRecord`, `Blackboard`, and node transcripts free of megabytes of inline base64; `flux-mind`'s `resolveAsset` hydrates `asset_ref` on demand into native multimodal wire formats across all four protocols (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
+  - **Active Agent Vision & Cross-Hop Re-Inspection**: `read_file` natively inspects workspace images (enforcing `WorkspacePolicy`) and relays `asset_ref` parts to the successor thought via `flux-mind`'s `ToolExecutionResult.parts`; `view_asset(assetId)` lets later relay hops or probe thoughts safely re-open session-registered blackboard image assets without accepting arbitrary filesystem paths.
+  - **Multimodal `.zip` Archives & Inspector Visibility**: `/export` bundles referenced images under `assets/` (stored uncompressed) and `/import` / `allmind import` restores and validates them into the target workspace `AssetStore` while preserving `flux-mind` archive compatibility; `[3 黑板]` and `[2 节点]` surface `📎` / `Assets` indicators and token estimates account for `asset_ref` attachments.
 - **Native `flux-mind` v3.0 Runtime Integration**:
   - Single-step peer thoughts with async tool relays (`onResultFocus`), tiered blackboard slicing, priority queue scheduling (`high | normal | low`), per-turn depth budgets (`/depth [unlimited|quick|standard|deep|long|<n>]` & `--depth`), and single-node termination (`/kill <thoughtId>` or `K` in Inspector).
   - **Version-Guarded Read Caching**: Read-only tools (`read_file`, `list_dir`, `search_files`) hook into `ToolDefinition.cacheVersion` via `WorkspaceContext.mutationVersion` for short-window single-flight deduplication (`(cached)` / `(coalesced)`), automatically invalidating on file writes/edits, shell runs, `/undo`, and permission mode changes.
@@ -83,6 +88,7 @@ allmind                                  # Interactive TUI in current workspace
 allmind -c                               # Continue latest workspace session
 allmind --provider deepseek              # Launch with DeepSeek preset
 allmind exec "Inspect src/ and run tests" # Headless one-shot execution
+allmind exec "Fix this layout" -i ui.png # Headless execution with image attachment(s)
 allmind export -o session.zip            # Export latest workspace session as node-split .zip
 allmind import session.zip               # Import an ALLMIND or Flux Studio .zip into workspace sessions
 allmind inspect session.zip --tab topo   # Inspect any session .zip offline without saving it
@@ -90,8 +96,9 @@ allmind inspect session.zip --tab topo   # Inspect any session .zip offline with
 
 ## Key Shortcuts & Slash Commands
 
-- **Shortcuts**: `Enter` send / smart-complete · `Alt+Enter` or `\` newline · `Tab` complete `/` or `@file` · `Ctrl+G` toggle 4-tab Flux Inspector (`←/→` tabs, `↑/↓` select, `Enter` inspect node, `K` kill node, `Del`/`Ctrl+X` supersede board entry) · `Ctrl+T` toggle Telemetry & Energy tab · `Ctrl+R` refresh remote models in `/model` · `Ctrl+C` stop / clear / exit
+- **Shortcuts**: `Enter` send / smart-complete · `Alt+Enter` or `\` newline · `Alt+V` paste clipboard image · `Tab` complete `/` or `@file` · `Ctrl+G` toggle 4-tab Flux Inspector (`←/→` tabs, `↑/↓` select, `Enter` inspect node, `K` kill node, `Del`/`Ctrl+X` supersede board entry) · `Ctrl+T` toggle Telemetry & Energy tab · `Ctrl+R` refresh remote models in `/model` · `Ctrl+C` stop / clear / exit
 - **Config & Models**: `/config [reload|open|path]`, `/provider`, `/model [name|list|refresh]`, `/models [refresh]`, `/effort [off|low|medium|high|xhigh|max|<custom>]`, `/depth [unlimited|quick|standard|deep|long|<n>]`
+- **Multimodal & Attachments**: `/attach [path|clear|rm <n>]`, `/paste`, `@image.png` mentions, terminal drag-and-drop image paths, `-i, --image <path>`
 - **Inspector, Control & Archives**: `/inspect [topo|node|board|stats]`, `/kill <thoughtId> [reason]`, `/board [json|supersede <id>]`, `/stats [live]`, `/context [tokens]`, `/export [path]`, `/import <path.zip>`
 - **Workspace & Session**: `/workspace`, `/sessions`, `/resume [id]`, `/rename <title>`, `/permissions` (`/mode`), `/undo`, `/diff`, `/status`, `/studio [port]`, `/verbose`, `/stop`, `/new`, `/exit`
 

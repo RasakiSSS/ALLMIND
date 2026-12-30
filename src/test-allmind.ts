@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LLMInferInput, LLMProvider } from 'flux-mind';
 import { PassThrough } from 'node:stream';
-import { createLLMProvider, encodeSessionArchiveZip, ToolRegistry } from 'flux-mind';
+import { AssetStore } from './session/assets.js';
+import { inspectImageBuffer, MAX_IMAGE_BYTES, parseDroppedImagePath, formatByteSize } from './media/image.js';
+import { estimateMessagesTokens } from './telemetry/estimator.js';
+import { decodeSessionArchiveZip, readZipBuffer, createLLMProvider, encodeSessionArchiveZip, ToolRegistry } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { parseConfigToml, serializeConfigToml } from './config/toml.js';
 import { fetchProviderModels } from './config/models.js';
@@ -32,6 +35,14 @@ import { buildDepthPicker, buildEffortPicker, buildModePicker, SelectPicker, Ste
 import { FluxInspectorState, formatEnginePulseStrip, renderInspectorDrawer } from './ui/inspector.js';
 import { decodeSessionZipBuffer, renderOfflineArchiveInspection } from './session/import.js';
 import { createZipArchive, readZipArchive } from './utils/zip.js';
+
+function pngHeader(width = 32, size = 24) {
+  const bytes = Buffer.alloc(size);
+  bytes.write('89504e470d0a1a0a0000000d49484452', 'hex');
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(16, 20);
+  return bytes;
+}
 
 let passed = 0;
 async function check(name: string, test: () => Promise<void> | void): Promise<void> {
@@ -641,7 +652,10 @@ stream = true
     assert.deepEqual(completeSlashCommand('/pe').map(spec => spec.name), ['/permissions']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
-    assert.equal(completeSlashCommand('/').length, 28);
+    assert.equal(ALLMIND_VERSION, '0.6.0');
+    assert.equal(completeSlashCommand('/').length, 30);
+    assert.deepEqual(completeSlashCommand('/at').map(c => c.name), ['/attach']);
+    assert.deepEqual(completeSlashCommand('/pa').map(c => c.name), ['/paste']);
     assert.deepEqual(completeSlashCommand('/im').map(c => c.name), ['/import']);
     assert.deepEqual(completeSlashCommand('/de').map(spec => spec.name), ['/depth']);
     assert.deepEqual(completeSlashCommand('/ki').map(spec => spec.name), ['/kill']);
@@ -704,7 +718,10 @@ stream = true
     output.on('data', chunk => {
       transcript += chunk.toString();
     });
-    const session = await createAllmindSession({ ...options, provider: offline });
+    const session = await createAllmindSession({
+      ...options, provider: offline, apiKey: 'offline',
+      readClipboard: async () => ({ kind: 'image', bytes: pngHeader(30), label: 'clip.png' }),
+    });
     const tui = new AllmindTui(
       session,
       new TerminalRenderer(output, output),
@@ -715,6 +732,27 @@ stream = true
     const running = tui.run();
     try {
       assert.equal(input.isRaw, true);
+      const dropped = path.join(temp, 'screen shot.png');
+      await fs.writeFile(dropped, pngHeader());
+      const waitForStaged = async (count: number) => {
+        for (let i = 0; i < 100 && session.getStagedAssets().length < count; i++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(session.getStagedAssets().length, count);
+      };
+      input.write('\x1bv');
+      await waitForStaged(1);
+      input.write(`\x1b[200~"${dropped}"\x1b[201~`);
+      await waitForStaged(2);
+      assert.equal(tui.composer.buffer, '');
+      input.write('\r');
+      for (let i = 0; i < 100 && session.getStagedAssets().length; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await session.engine.waitForQuiescence(5000);
+      assert.equal(session.getSessionRecord().turns[0]?.text, 'Inspect the attached image(s).');
+      assert.ok(transcript.includes('📎 clip.png'));
+      session.reset();
       input.write('\x1b[200~alpha\r\nbeta\x1b[201~');
       assert.equal(tui.composer.buffer, 'alpha\nbeta');
       assert.equal(session.getSessionRecord().turns.length, 0);
@@ -1515,6 +1553,242 @@ stream = true
       assert.equal(killSession.getGraphSnapshot().nodes[blockedThoughtId]?.status, 'killed');
     } finally {
       killSession.dispose();
+    }
+  });
+  await check('Image headers, dropped paths, size checks and content addressing', async () => {
+    const png = pngHeader();
+    assert.deepEqual(inspectImageBuffer(png), { mimeType: 'image/png', ext: 'png', width: 32, height: 16 });
+    const gif = Buffer.from('47494638396120001000', 'hex');
+    assert.deepEqual(inspectImageBuffer(gif), { mimeType: 'image/gif', ext: 'gif', width: 32, height: 16 });
+    for (const marker of ['c0', 'c1', 'c2']) {
+      const jpeg = Buffer.from(`ffd8ffe000040000ff${marker}000b080010002001011100ffd9`, 'hex');
+      assert.deepEqual(inspectImageBuffer(jpeg), { mimeType: 'image/jpeg', ext: 'jpg', width: 32, height: 16 });
+    }
+    for (const chunk of ['VP8 ', 'VP8X', 'VP8L']) {
+      const webp = Buffer.alloc(30);
+      webp.write('RIFF');
+      webp.writeUInt32LE(22, 4);
+      webp.write('WEBP' + chunk, 8);
+      webp.writeUInt32LE(10, 16);
+      if (chunk === 'VP8 ') {
+        webp.write('9d012a20001000', 23, 'hex');
+      } else if (chunk === 'VP8X') {
+        webp[24] = 31;
+        webp[27] = 15;
+      } else {
+        webp[20] = 0x2f;
+        webp.writeUInt32LE(31 + (15 << 14), 21);
+      }
+      assert.deepEqual(inspectImageBuffer(webp), { mimeType: 'image/webp', ext: 'webp', width: 32, height: 16 });
+    }
+    assert.equal(inspectImageBuffer(png.subarray(0, 15)), null);
+    assert.equal(inspectImageBuffer(Buffer.from('ffd8ffe000104a', 'hex')), null);
+    assert.equal(inspectImageBuffer(Buffer.from('RIFF....WEBPVP8X')), null);
+    assert.equal(parseDroppedImagePath("'C:\\foo\\a.png'"), 'C:\\foo\\a.png');
+    assert.equal(parseDroppedImagePath('"shot.webp"'), 'shot.webp');
+    assert.equal(parseDroppedImagePath("& 'img.jpg'"), 'img.jpg');
+    assert.equal(parseDroppedImagePath('a.ts'), null);
+    assert.equal(parseDroppedImagePath('a\nb.png'), null);
+    assert.equal(formatByteSize(512), '512 B');
+    assert.equal(formatByteSize(43315), '42.3 KB');
+    const opts = { homeDir: temp, workspaceRoot: root };
+    const store = new AssetStore(opts);
+    await assert.rejects(store.ingestBuffer(Buffer.from('fake'), { label: 'fake.png' }), /unsupported/);
+    await assert.rejects(store.ingestBuffer(Buffer.alloc(MAX_IMAGE_BYTES + 1)), /10 MB/);
+    await assert.rejects(store.ingestBuffer(Buffer.alloc(0)), /empty/);
+    const info = await store.ingestBuffer(png);
+    assert.match(info.asset.id, /^img_[a-f0-9]{12}$/);
+    assert.deepEqual(await store.ingestBuffer(png), info);
+    assert.equal(store.listSessionAssets().length, 1);
+    assert.equal(await new AssetStore(opts).readAssetBytes(info.asset.id), null);
+    assert.equal(await store.readAssetBytes('../outside'), null);
+    const restored = await store.restoreArchiveAsset({ id: '../outside', kind: 'image' }, png);
+    assert.equal(restored.asset.id, info.asset.id);
+    await assert.rejects(store.restoreArchiveAsset(info.asset, Buffer.from('invalid')), /unsupported/);
+  });
+
+  await check('Asset refs hydrate only on the wire in all four protocols', async () => {
+    const store = new AssetStore({ homeDir: temp, workspaceRoot: root });
+    const png = pngHeader();
+    const { asset } = await store.ingestBuffer(png);
+    const part = store.toAssetRefPart(asset);
+    const data = png.toString('base64');
+    const url = 'data:image/png;base64,' + data;
+    const expected = {
+      'openai-chat': { type: 'image_url', image_url: { url, detail: 'auto' } },
+      'openai-responses': { type: 'input_image', image_url: url, detail: 'auto' },
+      anthropic: { type: 'image', source: { type: 'base64', media_type: 'image/png', data } },
+      gemini: { inlineData: { mimeType: 'image/png', data } },
+    };
+    const messages: LLMInferInput['messages'] = [{ role: 'user', content: [part] }];
+    const overhead = estimateMessagesTokens([{ role: 'user', content: [] }], []);
+    assert.equal(estimateMessagesTokens(messages, []) - overhead, 1000);
+    assert.equal(estimateMessagesTokens([{ role: 'user', content: [
+      { type: 'asset_ref', asset: { id: 'voice', kind: 'audio' } },
+    ] }], []) - overhead, 500);
+    const original = globalThis.fetch;
+    try {
+      for (const protocol of Object.keys(expected) as Array<keyof typeof expected>) {
+        let sent: unknown;
+        globalThis.fetch = async (_, init) => {
+          const body = JSON.parse(String(init?.body));
+          sent = body.contents?.[0].parts ?? body.input?.[0].content ?? body.messages.at(-1).content;
+          return Response.json({
+            choices: [{ message: { content: 'ok' } }], output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+            content: [{ type: 'text', text: 'ok' }], candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+          });
+        };
+        const provider = createLLMProvider({
+          protocol, model: 'offline', apiKey: 'test', baseUrl: 'https://offline.invalid', stream: false,
+          resolveAsset: ref => store.resolveContentPart(ref),
+        });
+        await provider.inferStep({ packet: { parentId: null } as LLMInferInput['packet'], messages, step: 1, maxSteps: 1, tools: [] });
+        assert.deepEqual(sent, [expected[protocol]], protocol);
+        assert.ok(!JSON.stringify(messages).includes(data));
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  await check('Image staging commands, deduplication and transactional turn limits', async () => {
+    assert.deepEqual(parseCliArgs(['exec', 'check ui', '-i', 'a.png', '--image', 'b.jpg']).images, ['a.png', 'b.jpg']);
+    assert.throws(() => parseCliArgs(['inspect', 'file.zip', '-i', 'a.png']));
+    const session = await createAllmindSession({
+      homeDir: temp, workspaceRoot: root, provider: offline,
+      readClipboard: async () => ({ kind: 'image', bytes: pngHeader(77), label: 'clip.png' }),
+    });
+    const out = new PassThrough();
+    let log = '';
+    out.on('data', chunk => { log += chunk; });
+    const command = (text: string) => handleSlashCommand(text, {
+      session, renderer: new TerminalRenderer(out, out), studio: new Studio(), exit() {},
+    });
+    try {
+      const file = path.join(outside, 'test  file.png');
+      await fs.writeFile(file, pngHeader());
+      await command(`/attach "${file}"`);
+      await command('/attach');
+      assert.match(log, /\[1\] test  file.png/);
+      await command('/paste');
+      await command('/paste');
+      assert.equal(session.getStagedAssets().length, 2);
+      await command('/attach rm 1');
+      assert.equal(session.getStagedAssets()[0]?.asset.label, 'clip.png');
+      await command('/attach rm');
+      await command('/attach');
+      assert.match(log, /No staged image/);
+      for (let i = 1; i <= 8; i++) await session.stageImageBuffer(pngHeader(i));
+      await session.stageImageBuffer(pngHeader(1));
+      await assert.rejects(session.stageImageBuffer(pngHeader(9)), /8 images/);
+      await assert.rejects(session.submit('too many', { images: [file] }), /8 images/);
+      assert.equal(session.getStagedAssets().length, 8);
+      await command('/attach clear');
+      assert.equal(session.getStagedAssets().length, 0);
+      const images = [1, 2, 3].map(n => ({ bytes: pngHeader(n, 9 * 1024 * 1024) }));
+      await assert.rejects(session.submit('too large', { images }), /24 MB/);
+      assert.equal(session.getSessionRecord().turns.length, 0);
+      assert.equal(session.engine.exportBlackboard().entries.length, 0);
+      await session.stageClipboardImage();
+      await session.submit('');
+      await session.engine.waitForQuiescence(5000);
+      assert.equal(session.getSessionRecord().turns[0]?.text, 'Inspect the attached image(s).');
+      assert.equal(session.getStagedAssets().length, 0);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  await check('Workspace vision, relay tools, session isolation and multimodal ZIP round trip', async () => {
+    const workspaceRoot = path.join(temp, 'vision');
+    const targetRoot = path.join(temp, 'restored');
+    await fs.mkdir(workspaceRoot);
+    await fs.mkdir(targetRoot);
+    const external = path.join(outside, 'secret.png');
+    await fs.writeFile(external, pngHeader(40));
+    await fs.writeFile(path.join(workspaceRoot, 'shot.png'), pngHeader(41));
+    await fs.writeFile(path.join(workspaceRoot, 'other.bin'), pngHeader(42));
+    await fs.writeFile(path.join(workspaceRoot, 'binary.bin'), Buffer.from([0, 1, 255]));
+    const hops: string[][] = [];
+    let externalId = '';
+    const provider = scriptedProvider(async input => {
+      hops.push(input.messages.flatMap(m => Array.isArray(m.content)
+        ? m.content.flatMap(p => p.type === 'asset_ref' ? [p.asset.id] : []) : []));
+      const call = hops.length === 1 ? tool('read_file', { path: 'other.bin' })
+        : hops.length === 2 ? tool('view_asset', { assetId: externalId })
+        : tool('surface', { message: 'done', urgency: 'final' });
+      return { content: '', toolCalls: [call] };
+    });
+    const source = await createAllmindSession({ homeDir: temp, workspaceRoot, provider, mode: 'workspace-write' });
+    const target = await createAllmindSession({ homeDir: temp, workspaceRoot: targetRoot, provider: offline });
+    try {
+      const expanded = await source.workspace.expandAtFileMentions('@shot.png @../outside/secret.png', source.policy);
+      assert.deepEqual(expanded.referencedFiles, ['shot.png']);
+      assert.equal(expanded.expandedText, '@shot.png @../outside/secret.png');
+      const read = (path: string) => source.tools.get('read_file')!.execute({ path });
+      await assert.rejects(async () => read('../outside/secret.png'));
+      await assert.rejects(async () => read('binary.bin'), /Binary file cannot be read/);
+      const result = await read('shot.png');
+      assert.ok(typeof result !== 'string' && result.parts?.[0]?.type === 'asset_ref');
+      const shotId = result.parts[0].asset.id;
+      assert.match(result.output, /Image: shot.png \(image\/png, 41x16, 24 B, assetId=img_/);
+      externalId = (await source.stageImageFile(external)).asset.id;
+      for (const assetId of ['img_000000000000', '../outside/secret.png']) {
+        await assert.rejects(async () => source.tools.get('view_asset')!.execute({ assetId }), /Unknown session asset/);
+      }
+      assert.equal((await source.submit('compare @shot.png', { images: ['shot.png'] })).kind, 'started');
+      await source.engine.waitForQuiescence(5000);
+      const rootEntry = source.engine.exportBlackboard().entries.find(e => e.type === 'root_intent');
+      assert.deepEqual(rootEntry?.assets?.map(a => a.id), [externalId, shotId]);
+      const readAsset = source.getAssetStore().listSessionAssets().find(a => a.label === 'other.bin')!;
+      assert.deepEqual(hops[0], [externalId, shotId]);
+      assert.ok(hops[1]?.includes(readAsset.id));
+      assert.ok(hops[2]?.includes(externalId));
+      assert.equal((await source.submit('again @shot.png')).kind, 'injected');
+      await source.engine.waitForQuiescence(5000);
+      assert.ok(hops.at(-1)?.includes(shotId));
+      const graph = source.getGraphSnapshot();
+      assert.match(JSON.stringify(graph.nodes.T1?.messagesSnapshot), /asset_ref/);
+      assert.doesNotMatch(JSON.stringify(source.saveSession()), /base64,|iVBORw0KGgo/);
+      const state = new FluxInspectorState();
+      state.openTab('board');
+      const drawer = renderInspectorDrawer({
+        state, snapshot: source.getEngineSnapshot(), graph, telemetry: source.getTelemetry(),
+        depth: source.getDepth(), width: 110, maxRows: 25, useColor: false,
+      });
+      assert.match(drawer.text, /📎/);
+      const archive = await source.exportSession('images.zip');
+      const bytes = await fs.readFile(archive.zipPath);
+      const files = readZipBuffer(bytes);
+      const manifest = JSON.parse(files.get('manifest.json')!.toString());
+      assert.equal(manifest.assets.length, 3);
+      assert.deepEqual(files.get(`assets/${readAsset.id}.png`), pngHeader(42));
+      assert.equal(decodeSessionArchiveZip(bytes).format, 'allmind-session-archive');
+      assert.equal(decodeSessionZipBuffer(bytes).assetBlobs.length, 3);
+      const badZip = createZipArchive([...files].map(([path, data]) => ({
+        path, data: path.startsWith('assets/') ? Buffer.from('bad image') : data,
+      })));
+      assert.throws(() => decodeSessionZipBuffer(badZip), /Invalid or oversized archive image/);
+      const output = new PassThrough();
+      const view = () => target.tools.get('view_asset')!.execute({ assetId: externalId });
+      await assert.rejects(async () => view(), /Unknown session asset/);
+      await handleSlashCommand('/import ' + archive.zipPath, {
+        session: target, renderer: new TerminalRenderer(output, output), studio: new Studio(), exit() {},
+      });
+      assert.equal(target.getSessionRecord().assets?.length, 3);
+      assert.deepEqual((await target.getAssetStore().readAssetBytes(readAsset.id))?.bytes, pngHeader(42));
+      const reopened = await view();
+      assert.ok(typeof reopened !== 'string' && reopened.parts?.[0]?.type === 'asset_ref');
+      const saved = target.saveSession();
+      target.reset();
+      await assert.rejects(async () => view(), /Unknown session asset/);
+      await target.stageImageBuffer(pngHeader(43));
+      assert.ok(target.resumeSession(saved.id));
+      assert.equal(target.getStagedAssets().length, 0);
+      assert.ok(await view());
+    } finally {
+      source.dispose();
+      target.dispose();
     }
   });
   console.log(`\n${passed} tests passed.`);

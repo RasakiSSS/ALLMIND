@@ -326,7 +326,12 @@ export function renderInspectorDrawer(input: RenderInspectorInput): RenderInspec
       const cachePct = node.totalInputTokens > 0
         ? ` (${(node.totalCachedInputTokens / node.totalInputTokens * 100).toFixed(0)}% cache)`
         : '';
-      const line3 = `Tokens: In ${formatCompactTokens(node.totalInputTokens)}${cachePct} · Out ${formatCompactTokens(node.totalOutputTokens)} (思考 ${formatCompactTokens(node.totalReasoningTokens)}) │ Board ${node.boardEntryIds.length} · Surface ${node.surfaces.length}`;
+      const boardIds = new Set(node.boardEntryIds);
+      const assetIds = new Set(snapshot.blackboard.allEntries
+        .filter(entry => boardIds.has(entry.id))
+        .flatMap(entry => entry.assets?.map(asset => asset.id) ?? []));
+      const assetCount = assetIds.size ? ` · Assets ${assetIds.size}` : '';
+      const line3 = `Tokens: In ${formatCompactTokens(node.totalInputTokens)}${cachePct} · Out ${formatCompactTokens(node.totalOutputTokens)} (思考 ${formatCompactTokens(node.totalReasoningTokens)}) │ Board ${node.boardEntryIds.length} · Surface ${node.surfaces.length}${assetCount}`;
       body.push(boxRow(line1, paint(clipCells(line1, inner - 2), 36, useColor)));
       body.push(boxRow(line2));
       body.push(boxRow(line3));
@@ -381,7 +386,7 @@ export function renderInspectorDrawer(input: RenderInspectorInput): RenderInspec
         const isSup = supersededSet.has(entry.id);
         const mark = isSup ? '~' : '●';
         const sal = isSup ? 'superseded' : `sal ${entry.salience.toFixed(2)}`;
-        const rawLine = `${selected ? '›' : ' '} ${mark} [${entry.type}] ${entry.id} (E${entry.epoch} · ${sal} · ${entry.createdBy}): ${entry.content}`;
+        const rawLine = `${selected ? '›' : ' '} ${mark} [${entry.type}]${entry.assets?.length ? ` 📎${entry.assets.length}` : ''} ${entry.id} (E${entry.epoch} · ${sal} · ${entry.createdBy}): ${entry.content}`;
         const clipped = clipCells(rawLine, inner - 2);
         const styled = selected ? paint(clipped, 96, useColor) : isSup ? paint(clipped, 2, useColor) : clipped;
         body.push(boxRow(clipped, styled));

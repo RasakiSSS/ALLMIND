@@ -1,15 +1,18 @@
+import { ALLMIND_VERSION } from '../types.js';
+
 export function formatLogoBanner(width: number, useColor: boolean): string {
   const logo = width >= 68
     ? ' \u2584\u2580\u2588 \u2588   \u2588   \u2588\u2580\u2584\u2580\u2588 \u2588 \u2588\u2584 \u2588 \u2588\u2580\u2584\n \u2588\u2580\u2588 \u2588\u2584\u2584 \u2588\u2584\u2584 \u2588 \u2580 \u2588 \u2588 \u2588 \u2580\u2588 \u2588\u2584\u2580'
-    : '\u25c6 ALLMIND v0.3.0';
+    : `\u25c6 ALLMIND v${ALLMIND_VERSION}`;
   return useColor ? `\x1b[96;1m${logo}\x1b[0m` : logo;
 }
 
-export function formatUserTurn(text: string, referencedFiles: string[], useColor: boolean): string {
+export function formatUserTurn(text: string, referencedFiles: string[], useColor: boolean, attachments: string[] = []): string {
   const prompt = '\u276f ';
   const body = useColor ? `\x1b[1;96m${prompt}${text}\x1b[0m` : `${prompt}${text}`;
-  const files = referencedFiles.length
-    ? `\n${useColor ? '\x1b[2m' : ''}${referencedFiles.map(file => '@' + file).join(' ')}${useColor ? '\x1b[0m' : ''}`
+  const badges = [...referencedFiles.map(file => '@' + file), ...attachments.map(label => '📎 ' + label)];
+  const files = badges.length
+    ? `\n${useColor ? '\x1b[2m' : ''}${badges.join(' ')}${useColor ? '\x1b[0m' : ''}`
     : '';
   const rule = '\u2500'.repeat(56);
   return `\n${useColor ? `\x1b[2m${rule}\x1b[0m` : rule}\n${body}${files}`;

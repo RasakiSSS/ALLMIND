@@ -1,4 +1,6 @@
+import type { ClipboardReader } from './media/clipboard.js';
 import type {
+  AssetRef,
   BlackboardSerializedState,
   DepthPreset,
   FiberStreamEvent,
@@ -12,7 +14,7 @@ import type {
   TraceEvent,
 } from 'flux-mind';
 
-export const ALLMIND_VERSION = '0.5.0';
+export const ALLMIND_VERSION = '0.6.0';
 
 export type PermissionMode = 'read-only' | 'ask' | 'workspace-write' | 'full-access';
 
@@ -348,7 +350,12 @@ export interface SessionGraphSnapshot {
   boardEvents: RecordedBoardEvent[];
 }
 
+export interface SubmitOptions {
+  images?: Array<string | { bytes: Buffer; label?: string }>;
+}
+
 export interface SessionRecord {
+  assets?: AssetRef[];
   version: 1;
   id: string;
   title: string;
@@ -397,6 +404,7 @@ export interface WorkspacePolicyOptions {
 }
 
 export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOptions {
+  readClipboard?: ClipboardReader;
   detectGitRoot?: boolean;
   probeModel?: string;
   reasoningEffort?: EffortLevel | 'off';
@@ -431,6 +439,7 @@ export interface AllmindSessionOptions extends WorkspacePolicyOptions, LaunchOpt
 }
 
 export interface CliParsedArgs extends LaunchOptions {
+  images?: string[];
   command: 'repl' | 'exec' | 'export' | 'import' | 'inspect' | 'help' | 'version';
   prompt?: string;
   exportSessionId?: string;

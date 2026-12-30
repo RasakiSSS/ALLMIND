@@ -1,3 +1,7 @@
+import { inspectImageBuffer, MAX_IMAGE_BYTES } from '../media/image.js';
+import { createZipArchive } from '../utils/zip.js';
+import { imageAssetId, isImageAssetId } from './assets.js';
+import type { ArchiveAssetBlob } from './export.js';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -44,6 +48,7 @@ export interface ImportArchiveOptions {
 }
 
 export interface ImportedSessionArchive {
+  assetBlobs: ArchiveAssetBlob[];
   format: 'allmind-session-archive' | 'flux-mind-session-archive';
   record: SessionRecord;
   engineArchive: SessionArchiveData;
@@ -571,16 +576,49 @@ function decodeFluxMindRecord(
   };
 }
 
+function decodeImages(files: Map<string, Buffer>): ArchiveAssetBlob[] {
+  const manifest = parseJsonObject(files.get('manifest.json')?.toString('utf8') ?? '{}', 'manifest.json');
+  const byFile = new Map<string, JsonRow>();
+  if (Array.isArray(manifest.assets)) {
+    for (const row of manifest.assets) {
+      if (typeof row?.file === 'string') byFile.set(row.file, row);
+    }
+  }
+  const blobs = new Map<string, ArchiveAssetBlob>();
+  for (const [file, bytes] of files) {
+    if (!file.startsWith('assets/') && !byFile.has(file)) continue;
+    const inspected = inspectImageBuffer(bytes);
+    if (!inspected || bytes.length > MAX_IMAGE_BYTES) throw new Error(`Invalid or oversized archive image: ${file}`);
+    const row = byFile.get(file);
+    const rawId = str(row?.id) ?? path.parse(file).name;
+    const id = isImageAssetId(rawId) ? rawId : imageAssetId(bytes);
+    if (blobs.has(id)) throw new Error(`Duplicate archive image: ${id}`);
+    blobs.set(id, {
+      asset: { id, kind: 'image', mimeType: inspected.mimeType, label: str(row?.label), byteLength: bytes.length },
+      ext: inspected.ext, bytes,
+    });
+  }
+  return [...blobs.values()];
+}
+
 export function decodeSessionZipBuffer(
   zipBuffer: Buffer | Uint8Array,
   options: ImportArchiveOptions = {},
 ): ImportedSessionArchive {
-  const engineArchive = decodeSessionArchiveZip(zipBuffer);
+  // Flux limits the entire ZIP to 32 MiB. Keep that bound on engine data
+  // while allowing multiple turns of separately validated image attachments.
+  const files = readZipBuffer(zipBuffer, { maxTotalBytes: 32 * 1024 * 1024 + zipBuffer.byteLength });
+  const assetBlobs = decodeImages(files);
+  const engineArchive = decodeSessionArchiveZip(assetBlobs.length
+    ? createZipArchive([...files].filter(([file]) => !file.startsWith('assets/')).map(([path, data]) => ({ path, data })))
+    : zipBuffer);
   const record = engineArchive.format === 'allmind-session-archive'
-    ? decodeAllmindRecord(readZipBuffer(zipBuffer), engineArchive, options)
+    ? decodeAllmindRecord(files, engineArchive, options)
     : decodeFluxMindRecord(engineArchive, options);
+  if (assetBlobs.length) record.assets = assetBlobs.map(blob => blob.asset);
   engineArchive.session.id = record.id;
   return {
+    assetBlobs,
     format: engineArchive.format,
     record,
     engineArchive,

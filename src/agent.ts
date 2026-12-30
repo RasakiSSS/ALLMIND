@@ -1,4 +1,8 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { readClipboardImage } from './media/clipboard.js';
+import { MAX_IMAGES_PER_TURN, MAX_TURN_IMAGE_BYTES } from './media/image.js';
+import { AssetStore, type StoredAssetInfo } from './session/assets.js';
 import { createLLMProvider, DEPTH_BUDGETS, FluxEngine } from 'flux-mind';
 import type { LLMInferInput, LLMProvider, ReasoningEffort, SessionArchiveData, ThoughtPacket } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
@@ -27,11 +31,13 @@ import type {
   SessionGraphSnapshot,
   SessionRecord,
   SessionTelemetrySnapshot,
+  SubmitOptions,
 } from './types.js';
 import { defaultContextWindowForModel, parseDepthSetting, parseEffortSetting } from './types.js';
 import { WorkspaceContext } from './workspace/context.js';
 
 export class MutableLLMProvider implements LLMProvider {
+  private assetStore?: AssetStore;
   private primary?: LLMProvider;
   private probe?: LLMProvider;
   private recorder?: SessionGraphRecorder;
@@ -43,6 +49,10 @@ export class MutableLLMProvider implements LLMProvider {
     private readonly temperature?: number,
     private readonly telemetry?: TelemetryTracker,
   ) {}
+
+  setAssetStore(store?: AssetStore): void {
+    this.assetStore = store;
+  }
 
   setRecorder(recorder?: SessionGraphRecorder): void {
     this.recorder = recorder;
@@ -91,6 +101,7 @@ export class MutableLLMProvider implements LLMProvider {
     return createLLMProvider({
       protocol,
       instructions: this.instructions,
+      resolveAsset: asset => this.assetStore?.resolveContentPart(asset) ?? null,
       baseUrl,
       apiKey,
       model,
@@ -237,7 +248,13 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     });
   }
 
+  const assetOptions = { homeDir: options.homeDir, workspaceRoot: root };
+  let stagedAssets: StoredAssetInfo[] = [];
+
   function build(record: SessionRecord, engineArchive?: SessionArchiveData) {
+    const assetStore = new AssetStore(assetOptions);
+    assetStore.registerExisting(record.assets);
+    for (const entry of record.blackboard.entries) assetStore.registerExisting(entry.assets);
     const recorder = new SessionGraphRecorder(record.graph);
     const undoStack = new UndoStack();
     const diffs: FileEditDiffRecord[] = [];
@@ -252,6 +269,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       }
     }
     const tools = createCodingTools(policy, {
+      assetStore,
       shellTimeoutMs: options.shellTimeoutMs,
       approvals,
       undoStack,
@@ -268,6 +286,8 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
 
     function saveSession(): SessionRecord {
       record.blackboard = engine.exportBlackboard();
+      const assets = assetStore.listSessionAssets();
+      if (assets.length) record.assets = assets;
       record.telemetry = telemetry.exportSnapshot();
       recorder.syncEngineSnapshot(engine.getSnapshot('live'));
       record.graph = recorder.exportSnapshot();
@@ -311,7 +331,8 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       engine.importBlackboard(record.blackboard);
     }
     provider.setRecorder(recorder);
-    return { record, tools, undoStack, diffs, engine, recorder, saveSession };
+    provider.setAssetStore(assetStore);
+    return { record, assetStore, tools, undoStack, diffs, engine, recorder, saveSession };
   }
 
   let current = build(newRecord());
@@ -342,6 +363,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     const next = build(record);
     current.engine.dispose();
     current = next;
+    stagedAssets = [];
     telemetry.importSnapshot(record.telemetry);
     policy.setMode(options.mode ?? record.mode);
     configure({
@@ -372,7 +394,60 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     }
   }
 
+  function addImage(queue: StoredAssetInfo[], info: StoredAssetInfo): StoredAssetInfo {
+    const existing = queue.find(item => item.asset.id === info.asset.id);
+    if (existing) return existing;
+    if (queue.length >= MAX_IMAGES_PER_TURN) throw new Error(`At most ${MAX_IMAGES_PER_TURN} images per turn.`);
+    const total = queue.reduce((sum, item) => sum + (item.asset.byteLength ?? 0), info.asset.byteLength ?? 0);
+    if (total > MAX_TURN_IMAGE_BYTES) throw new Error('Images exceed the 24 MB per-turn limit.');
+    queue.push(info);
+    return info;
+  }
+
+  async function stage(image: string | { bytes: Buffer; label?: string }): Promise<StoredAssetInfo> {
+    const session = current;
+    const pending = new AssetStore(assetOptions);
+    const info = typeof image === 'string' ? await pending.ingestFile(image) : await pending.ingestBuffer(image.bytes, image);
+    if (session !== current || session.engine.isDisposed()) throw new Error('Session is no longer active');
+    const added = addImage(stagedAssets, info);
+    session.assetStore.adopt(pending);
+    return structuredClone(added);
+  }
+
+  function stageImageFile(filePath: string, baseDir = root) {
+    return stage(path.resolve(baseDir, filePath));
+  }
+
+  function stageImageBuffer(bytes: Buffer, label?: string) {
+    return stage({ bytes, label });
+  }
+
+  async function stageClipboardImage(): Promise<{ staged: StoredAssetInfo[]; reason?: string }> {
+    const session = current;
+    const result = await (options.readClipboard ?? readClipboardImage)();
+    if (result.kind === 'empty') return { staged: [], reason: result.reason };
+    if (session !== current) throw new Error('Session changed during clipboard read.');
+    if (result.kind === 'image') return { staged: [await stageImageBuffer(result.bytes, result.label)] };
+    const staged = new Map<string, StoredAssetInfo>();
+    for (const file of result.paths) {
+      const info = await stageImageFile(file);
+      staged.set(info.asset.id, info);
+    }
+    return { staged: [...staged.values()] };
+  }
+
   return {
+    stageImageFile,
+    stageImageBuffer,
+    stageClipboardImage,
+    getAssetStore: () => current.assetStore,
+    getStagedAssets: () => structuredClone(stagedAssets),
+    clearStagedAssets: () => stagedAssets.splice(0).length,
+    removeStagedAsset(indexOrId?: number | string): StoredAssetInfo | null {
+      const index = typeof indexOrId === 'string' ? stagedAssets.findIndex(a => a.asset.id === indexOrId)
+        : (indexOrId ?? stagedAssets.length) - 1;
+      return Number.isInteger(index) && index >= 0 ? stagedAssets.splice(index, 1)[0] ?? null : null;
+    },
     policy,
     workspace,
     approvals,
@@ -383,21 +458,38 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     get engine() {
       return current.engine;
     },
-    async submit(text: string) {
+    async submit(text: string, submitOptions?: SubmitOptions) {
       const session = current;
-      const { expandedText, referencedFiles } = await workspace.expandAtFileMentions(text, policy);
+      const { expandedText, referencedFiles, imageFiles } = await workspace.expandAtFileMentions(text, policy);
+      // Keep unaccepted attachments out of session membership if validation fails.
+      const pending = new AssetStore(assetOptions);
+      const queue: StoredAssetInfo[] = [];
+      for (const image of submitOptions?.images ?? []) {
+        addImage(queue, typeof image === 'string' ? await pending.ingestFile(path.resolve(root, image))
+          : await pending.ingestBuffer(image.bytes, image));
+      }
+      for (const file of imageFiles) addImage(queue, await pending.ingestFile(file.absPath, file.relPath));
+      const combined = stagedAssets.slice();
+      for (const info of queue) addImage(combined, info);
+      const assets = combined.map(info => info.asset);
+      const parts = assets.map(asset => session.assetStore.toAssetRefPart(asset));
+      const media = parts.length ? { parts } : {};
+      if (!text.trim() && assets.length) text = 'Inspect the attached image(s).';
+      const prompt = expandedText.trim() ? expandedText : text;
       const { engine, record } = session;
       if (session !== current || engine.isDisposed()) throw new Error('Session is no longer active');
+      session.assetStore.adopt(pending);
       telemetry.startTurn();
       if (!record.turns.length && record.title === 'New session') {
         record.title = text.trim().split('\n')[0]!.slice(0, 80) || record.title;
       }
-      record.turns.push({ timestamp: Date.now(), kind: 'user', text, meta: { referencedFiles } });
+      record.turns.push({ timestamp: Date.now(), kind: 'user', text, meta: { referencedFiles, ...(assets.length ? { assets } : {}) } });
+      stagedAssets = [];
       const { turnEnergy } = resolveDepthBudget(activeDepth);
       if (engine.getStatus().rootIntentId) {
-        return { kind: 'injected' as const, ...engine.injectUserInput(expandedText, turnEnergy) };
+        return { kind: 'injected' as const, ...engine.injectUserInput(prompt, { energy: turnEnergy, ...media }) };
       }
-      return { kind: 'started' as const, rootIntentId: engine.startIntent(expandedText, options.initialEnergy ?? turnEnergy) };
+      return { kind: 'started' as const, rootIntentId: engine.startIntent(prompt, { energy: options.initialEnergy ?? turnEnergy, ...media }) };
     },
     stop(reason?: string) {
       current.engine.stop(reason);
@@ -405,6 +497,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     reset() {
       current.engine.dispose();
       current = build(newRecord());
+      stagedAssets = [];
       telemetry.reset(active.contextWindowTokens);
       return current.engine;
     },
@@ -579,6 +672,8 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
         defaultProvider: active.providerName, defaultProtocol: active.protocol,
         defaultModel: active.model, defaultMode: policy.getMode(),
       });
+      const restored = new AssetStore(assetOptions);
+      for (const blob of imported.assetBlobs) await restored.restoreArchiveAsset(blob.asset, blob.bytes);
       if (previous !== current || !current.engine.isQuiescent()) {
         throw new Error('Session changed during import. Retry when idle.');
       }
@@ -594,6 +689,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       const next = build(record, engineArchive);
       current.engine.dispose();
       current = next;
+      stagedAssets = [];
       if (record.telemetry) telemetry.importSnapshot(record.telemetry);
       else telemetry.reset(active.contextWindowTokens);
       return { format, record, nodeCount, boardEntryCount };
@@ -603,6 +699,7 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
       return exportSessionZip(saved, {
         outputPath,
         defaultDir: root,
+        assetStore: current.assetStore,
         energyLedger: current.engine.getEnergyLedger(),
       });
     },

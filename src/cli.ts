@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { loadDotEnv } from 'flux-mind';
 import { createAllmindSession } from './agent.js';
 import type { AllmindSession } from './agent.js';
+import { AssetStore } from './session/assets.js';
 import { exportSessionZip } from './session/export.js';
 import { ConfigStore } from './config/store.js';
 import { SessionStore } from './session/store.js';
@@ -42,6 +43,11 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     };
     const next = argv[index + 1];
     switch (flag) {
+      case '-i':
+      case '--image':
+        if (result.command !== 'exec' && result.command !== 'repl') throw new Error(`Unexpected argument: ${flag}`);
+        (result.images ??= []).push(take());
+        break;
       case '-p':
       case '--prompt':
         if (command === 'inspect' || command === 'import') throw new Error(`Unexpected argument: ${flag}`);
@@ -155,6 +161,7 @@ Options
   --tab <topo|node|board|stats>     Select an offline inspector tab (default: topo)
   --provider <name>                 Select a configured provider
   --protocol <protocol>             openai-chat | openai-responses | anthropic | gemini
+  -i, --image <path>                Attach an image (repeatable)
   --model <model>                   Override the model
   --base-url <url>                  Override the provider endpoint
   --effort <level>                  off | low | medium | high | xhigh | max | <custom> (default: off)
@@ -200,7 +207,7 @@ async function lineRepl(session: AllmindSession, renderer: TerminalRenderer, stu
       const line = await inputs.next();
       if (line.done) break;
       const text = line.value.trim();
-      if (!text || await handleSlashCommand(text, ctx)) continue;
+      if ((!text && !session.getStagedAssets().length) || await handleSlashCommand(text, ctx)) continue;
       if (!warnMissingKey(ctx)) await session.submit(text);
     }
     if (!exiting && !session.engine.isQuiescent()) await session.engine.waitForQuiescence();
@@ -235,8 +242,10 @@ async function main(): Promise<void> {
     const archiveFile = path.resolve(process.cwd(), args.archivePath);
     const info = await new WorkspaceContext({ workspaceRoot: args.cwd }).inspect();
     const { workspaceRoot, gitBranch } = info;
-    const { format, record, nodeCount, boardEntryCount } = await importSessionZipFile(archiveFile, { workspaceRoot, gitBranch });
+    const { format, record, nodeCount, boardEntryCount, assetBlobs } = await importSessionZipFile(archiveFile, { workspaceRoot, gitBranch });
     const store = new SessionStore();
+    const assets = new AssetStore({ workspaceRoot });
+    for (const blob of assetBlobs) await assets.restoreArchiveAsset(blob.asset, blob.bytes);
     // An imported archive must not grant broader permissions on a later resume.
     record.mode = new ConfigStore().load().defaultMode;
     const originalId = record.id;
@@ -260,7 +269,11 @@ async function main(): Promise<void> {
         ? `Session not found: ${args.exportSessionId}`
         : `No saved sessions found for workspace: ${workspace.workspaceRoot}`);
     }
+    const assetStore = new AssetStore({ workspaceRoot: workspace.workspaceRoot });
+    assetStore.registerExisting(record.assets);
+    for (const entry of record.blackboard.entries) assetStore.registerExisting(entry.assets);
     const exported = await exportSessionZip(record, {
+      assetStore,
       outputPath: args.outputPath,
       defaultDir: process.cwd(),
     });
@@ -315,6 +328,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    for (const image of args.images ?? []) await session.stageImageFile(path.resolve(process.cwd(), image));
     if (args.enableStudio) {
       const port = await studio.start(session, args.studioPort);
       renderer.status(`Studio: http://127.0.0.1:${port}`);
@@ -331,7 +345,7 @@ async function main(): Promise<void> {
         prompt = '';
         for await (const chunk of process.stdin) prompt += chunk;
       }
-      if (!prompt.trim()) throw new Error('Provide a prompt or use allmind exec - to read stdin.');
+      if (!prompt.trim() && !session.getStagedAssets().length) throw new Error('Provide a prompt or use allmind exec - to read stdin.');
       await session.submit(prompt);
       await session.engine.waitForQuiescence();
       if (session.engine.getStatus().totalThoughtErrors && !session.engine.getSnapshot().surfaces.passed.length) {

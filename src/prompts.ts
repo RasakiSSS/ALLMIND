@@ -18,6 +18,8 @@ export function buildAllmindInstructions(ctx: Pick<WorkspaceInfo, 'workspaceRoot
     `Git branch: ${ctx.gitBranch ?? 'unknown'}. Dirty files: ${ctx.gitDirtyCount ?? 0}.`,
     `Platform: ${ctx.platform}. Shell: ${shell}.`,
     `Permission mode: ${ctx.mode}. ${permissions[ctx.mode]}`,
+    'You can inspect workspace images with read_file and re-open earlier blackboard image attachments with view_asset(assetId).',
+    'When inspecting an image on the first hop, record key visual facts (error text, layout details, identifiers) via write_board so subsequent relay hops do not need to re-read the image unnecessarily.',
     'Inspect with list_dir, search_files, and read_file before editing. Batch independent read calls in one turn.',
     'External tool calls dissolve the current thought and wake an automatic relay thought with the results; set onResultFocus on tool calls to pass exact next-step intent.',
     'Keep file edits serialized—do not spawn parallel branches that mutate overlapping files. Use spawn (priority: high | normal | low) only for independent parallel investigation.',

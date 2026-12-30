@@ -1,8 +1,32 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { EngineEnergyLedger } from 'flux-mind';
+import { isImageAssetId, type AssetStore } from './assets.js';
+import { extForImageMime } from '../media/image.js';
+import type { AssetRef, EngineEnergyLedger } from 'flux-mind';
 import type { RecordedFiberNode, SessionRecord } from '../types.js';
 import { createZipArchive, type ZipInputEntry } from '../utils/zip.js';
+
+export type ArchiveAssetBlob = { asset: AssetRef; ext: string; bytes: Buffer };
+
+interface ArchiveOptions {
+  energyLedger?: EngineEnergyLedger | null;
+  assetStore?: AssetStore;
+  assetBlobs?: readonly ArchiveAssetBlob[];
+}
+
+function collectImages(record: SessionRecord): AssetRef[] {
+  const images = new Map<string, AssetRef>();
+  function collect(items: unknown) {
+    if (!Array.isArray(items)) return;
+    for (const asset of items) {
+      if (asset?.kind === 'image' && isImageAssetId(asset.id) && !images.has(asset.id)) images.set(asset.id, asset);
+    }
+  }
+  collect(record.assets);
+  for (const entry of record.blackboard.entries) collect(entry.assets);
+  for (const turn of record.turns) collect(turn.meta?.assets);
+  return [...images.values()];
+}
 
 export interface SessionExportResult {
   zipPath: string;
@@ -193,7 +217,7 @@ function buildNodeJsonl(node: RecordedFiberNode): string {
 
 export function buildSessionZipEntries(
   record: SessionRecord,
-  extra?: { energyLedger?: EngineEnergyLedger | null },
+  extra?: ArchiveOptions,
 ): { entries: ZipInputEntry[]; nodeCount: number } {
   const mtime = new Date(record.updatedAt || Date.now());
   const mainLines: unknown[] = [{
@@ -278,7 +302,14 @@ export function buildSessionZipEntries(
     };
   });
 
+  const assets = (extra?.assetBlobs ?? []).map(({ asset, ext, bytes }) => {
+    if (!isImageAssetId(asset.id) || extForImageMime(asset.mimeType) !== ext) throw new Error('Invalid archive image reference');
+    const file = `assets/${asset.id}.${ext}`;
+    nodeEntries.push({ path: file, data: bytes, mtime });
+    return { ...asset, file };
+  });
   const manifest = {
+    ...(assets.length ? { assets } : {}),
     format: 'allmind-session-archive',
     formatVersion: 1,
     exportedAt: new Date().toISOString(),
@@ -322,7 +353,7 @@ export function buildSessionZipEntries(
 
 export async function exportSessionZip(
   record: SessionRecord,
-  options?: { outputPath?: string; defaultDir?: string; energyLedger?: EngineEnergyLedger | null },
+  options?: ArchiveOptions & { outputPath?: string; defaultDir?: string },
 ): Promise<SessionExportResult> {
   const defaultFilename = `allmind-session-${record.id}.zip`;
   let targetPath = options?.outputPath
@@ -337,7 +368,15 @@ export async function exportSessionZip(
   }
   if (!targetPath.toLowerCase().endsWith('.zip')) targetPath += '.zip';
 
-  const { entries, nodeCount } = buildSessionZipEntries(record, { energyLedger: options?.energyLedger });
+  const blobs = new Map(options?.assetBlobs?.map(blob => [blob.asset.id, blob]));
+  if (options?.assetStore) {
+    for (const asset of collectImages(record)) {
+      if (blobs.has(asset.id)) continue;
+      const found = await options.assetStore.readAssetBytes(asset.id);
+      if (found) blobs.set(asset.id, { asset: found.info.asset, ext: found.info.ext, bytes: found.bytes });
+    }
+  }
+  const { entries, nodeCount } = buildSessionZipEntries(record, { ...options, assetBlobs: [...blobs.values()] });
   const zipBuffer = createZipArchive(entries);
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   await fs.writeFile(targetPath, zipBuffer);

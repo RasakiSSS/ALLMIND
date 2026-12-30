@@ -1,3 +1,6 @@
+import { isUtf8 } from 'node:buffer';
+import { formatByteSize, hasImageHeader, inspectImageBuffer, isLikelyImagePath, MAX_IMAGE_BYTES } from '../media/image.js';
+import type { StoredAssetInfo } from '../session/assets.js';
 import { randomUUID } from 'node:crypto';
 import type { FileEditDiffRecord } from '../types.js';
 import { buildUnifiedDiff } from '../utils/diff.js';
@@ -121,9 +124,33 @@ export function registerFsTools(
     },
   });
 
+  const { assetStore } = options;
+  function imageResult(info: StoredAssetInfo, size: number, prefix: string) {
+    const { asset, width, height } = info;
+    const dims = width && height ? `, ${width}x${height}` : '';
+    return {
+      output: `${prefix}: ${asset.label ?? asset.id} (${asset.mimeType}${dims}, ${formatByteSize(size)}, assetId=${asset.id})`,
+      parts: [assetStore!.toAssetRefPart(asset)],
+      assets: [asset],
+    };
+  }
+
+  registry.register({
+    name: 'view_asset',
+    description: 'Re-open an image asset previously attached in this session by its assetId from the blackboard.',
+    effect: 'read',
+    parametersSchema: schema({ assetId: { type: 'string' } }, ['assetId']),
+    execute: async args => {
+      const assetId = stringArg(args.assetId);
+      const found = await assetStore?.readAssetBytes(assetId);
+      if (!found) throw new Error(`Unknown session asset: ${assetId}`);
+      return imageResult(found.info, found.bytes.length, 'Asset');
+    },
+  });
+
   registry.register({
     name: 'read_file',
-    description: 'Read numbered lines from a text file.',
+    description: 'Inspect an image or read numbered lines from a text file.',
     effect: 'read',
     ...readCacheVersion,
     parametersSchema: schema({ path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } }, ['path']),
@@ -131,8 +158,16 @@ export function registerFsTools(
       const target = await policy.resolvePath(stringArg(args.path), 'read');
       const stat = await fs.stat(target.absPath);
       if (stat.isDirectory()) throw new Error(`Cannot read directory: ${target.relPath}`);
+      if (assetStore && stat.size > MAX_IMAGE_BYTES &&
+          (isLikelyImagePath(target.absPath) || await hasImageHeader(target.absPath))) {
+        throw new Error(`Image exceeds the 10 MB limit: ${target.relPath}`);
+      }
       const data = await fs.readFile(target.absPath);
-      if (data.subarray(0, 4096).includes(0)) throw new Error(`Binary file cannot be read: ${target.relPath}`);
+      if (assetStore && inspectImageBuffer(data)) {
+        const stored = await assetStore.ingestBuffer(data, { label: target.relPath });
+        return imageResult(stored, data.length, 'Image');
+      }
+      if (data.subarray(0, 4096).includes(0) || !isUtf8(data)) throw new Error(`Binary file cannot be read: ${target.relPath}`);
       const lines = data.toString('utf8').split(/\r?\n/);
       const start = Math.max(1, Math.floor(numberArg(args.startLine, 1)));
       const end = Math.min(lines.length, Math.max(start, Math.floor(numberArg(args.endLine, start + 399))), start + 499);
