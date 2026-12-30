@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseDroppedImagePath } from '../media/image.js';
+import { attachmentPrompt, parseDroppedMediaPath } from '../media/media.js';
 import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { TraceEvent } from 'flux-mind';
@@ -439,16 +439,16 @@ export class AllmindTui {
   private async pasteClipboardImage(): Promise<void> {
     try {
       const { staged, reason } = await this.session.stageClipboardImage();
-      this.renderer.status(plain(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard image.'));
+      this.renderer.status(plain(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard attachment.'));
     } catch (error) {
       this.renderer.status(plain(String(error)));
     }
     this.dirty = true;
   }
 
-  private async stageDroppedImage(file: string): Promise<void> {
+  private async stageDroppedFile(file: string): Promise<void> {
     try {
-      this.renderer.status(plain('Attached ' + attachmentLabel(await this.session.stageImageFile(file))));
+      this.renderer.status(plain('Attached ' + attachmentLabel(await this.session.stageFile(file))));
     } catch (error) {
       this.renderer.status(plain(String(error)));
     }
@@ -456,9 +456,10 @@ export class AllmindTui {
   }
 
   async send(text: string): Promise<void> {
-    const labels = this.session.getStagedAssets().map(({ asset }) => plain(asset.label ?? asset.id));
+    const assets = this.session.getStagedAssets().map(info => info.asset);
+    const labels = assets.map(asset => plain(asset.label ?? asset.id));
     if ((!text.trim() && !labels.length) || this.closed) return;
-    const displayText = text.trim() ? text : 'Inspect the attached image(s).';
+    const displayText = text.trim() ? text : attachmentPrompt(assets);
     if (!text.trimStart().startsWith('/')) this.renderer.status(formatUserTurn(displayText, [], this.renderer.useColor, labels));
     try {
       if (!await handleSlashCommand(text.trim(), {
@@ -512,7 +513,7 @@ export class AllmindTui {
         this.dirty = true;
         return;
       }
-      const dropped = !this.discardPaste && !state.buffer && parseDroppedImagePath(this.pasteBuffer);
+      const dropped = !this.discardPaste && !state.buffer && parseDroppedMediaPath(this.pasteBuffer);
       const file = dropped && path.resolve(this.session.workspace.workspaceRoot, dropped);
       let regular = false;
       try {
@@ -520,7 +521,7 @@ export class AllmindTui {
       } catch {
         // An inaccessible path is still valid text.
       }
-      if (file && regular) void this.stageDroppedImage(file);
+      if (file && regular) void this.stageDroppedFile(file);
       else if (!this.discardPaste) state.insert(this.pasteBuffer.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ''));
       this.pasteBuffer = '';
       state.endPaste();

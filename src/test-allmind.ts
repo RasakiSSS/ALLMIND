@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LLMInferInput, LLMProvider } from 'flux-mind';
 import { PassThrough } from 'node:stream';
+import { inspectMediaBuffer, parseDroppedMediaPath, MAX_PDF_BYTES, hasMediaHeader } from './media/media.js';
 import { AssetStore } from './session/assets.js';
 import { inspectImageBuffer, MAX_IMAGE_BYTES, parseDroppedImagePath, formatByteSize } from './media/image.js';
 import { estimateMessagesTokens } from './telemetry/estimator.js';
@@ -41,6 +42,25 @@ function pngHeader(width = 32, size = 24) {
   bytes.write('89504e470d0a1a0a0000000d49484452', 'hex');
   bytes.writeUInt32BE(width, 16);
   bytes.writeUInt32BE(16, 20);
+  return bytes;
+}
+
+const pdf = Buffer.from('%PDF-1.7\n<</Type /Pages>>\n<</Type /Page>>\n<</Type/Page>>\n%%EOF');
+const mp3 = Buffer.from('49443304000000000000', 'hex');
+function pcmWav() {
+  const bytes = Buffer.alloc(44 + 8000);
+  bytes.write('RIFF');
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write('WAVEfmt ', 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24);
+  bytes.writeUInt32LE(8000, 28);
+  bytes.writeUInt16LE(1, 32);
+  bytes.writeUInt16LE(8, 34);
+  bytes.write('data', 36);
+  bytes.writeUInt32LE(8000, 40);
   return bytes;
 }
 
@@ -652,7 +672,7 @@ stream = true
     assert.deepEqual(completeSlashCommand('/pe').map(spec => spec.name), ['/permissions']);
     assert.equal(completeSlashCommand('/model x').length, 0);
     assert.equal(completeSlashCommand('hello').length, 0);
-    assert.equal(ALLMIND_VERSION, '0.6.0');
+    assert.equal(ALLMIND_VERSION, '0.7.0');
     assert.equal(completeSlashCommand('/').length, 30);
     assert.deepEqual(completeSlashCommand('/at').map(c => c.name), ['/attach']);
     assert.deepEqual(completeSlashCommand('/pa').map(c => c.name), ['/paste']);
@@ -752,6 +772,16 @@ stream = true
       await session.engine.waitForQuiescence(5000);
       assert.equal(session.getSessionRecord().turns[0]?.text, 'Inspect the attached image(s).');
       assert.ok(transcript.includes('📎 clip.png'));
+      session.reset();
+      const droppedPdf = path.join(temp, 'user guide.pdf');
+      await fs.writeFile(droppedPdf, pdf);
+      input.write(`\x1b[200~"${droppedPdf}"\x1b[201~`);
+      await waitForStaged(1);
+      assert.equal(session.getStagedAssets()[0]?.asset.kind, 'file');
+      assert.equal(tui.composer.buffer, '');
+      await tui.send('');
+      await session.engine.waitForQuiescence(5000);
+      assert.equal(session.getSessionRecord().turns[0]?.text, 'Inspect the attached file(s).');
       session.reset();
       input.write('\x1b[200~alpha\r\nbeta\x1b[201~');
       assert.equal(tui.composer.buffer, 'alpha\nbeta');
@@ -1607,6 +1637,44 @@ stream = true
     await assert.rejects(store.restoreArchiveAsset(info.asset, Buffer.from('invalid')), /unsupported/);
   });
 
+  await check('PDF and audio signatures, metadata, drop paths and kind-specific limits', async () => {
+    const store = new AssetStore({ homeDir: temp, workspaceRoot: root });
+    assert.deepEqual(inspectMediaBuffer(Buffer.concat([Buffer.from('\ufeff \n'), pdf])),
+      { kind: 'file', ext: 'pdf', mimeType: 'application/pdf', pages: 2 });
+    assert.deepEqual(inspectMediaBuffer(pcmWav()),
+      { kind: 'audio', ext: 'wav', mimeType: 'audio/wav', audioFormat: 'wav', durationSec: 1 });
+    for (const bytes of [mp3, Buffer.from('fffb9064', 'hex'), Buffer.from('fff34800', 'hex')]) {
+      assert.equal(inspectMediaBuffer(bytes)?.audioFormat, 'mp3');
+    }
+    for (const bytes of [Buffer.from('%PDF-x.y'), Buffer.from('RIFFxxxxFAKE'), Buffer.from('ID3'),
+      Buffer.from('49443304000080000000', 'hex'), Buffer.from('fffd9064', 'hex'), Buffer.from('fffbfc64', 'hex'), Buffer.alloc(64)]) {
+      assert.equal(inspectMediaBuffer(bytes), null);
+    }
+    for (const label of ['bad.pdf', 'bad.wav', 'bad.mp3']) {
+      await assert.rejects(store.ingestBuffer(Buffer.from('plain text'), { label }), /unsupported/);
+    }
+    for (const name of ['a.PDF', 'b.wav', 'c.mp3', 'd.png']) {
+      assert.equal(parseDroppedMediaPath("& '" + name + "'"), name);
+    }
+    assert.equal(parseDroppedMediaPath('a.ts'), null);
+    assert.equal(parseDroppedMediaPath('a\nb.pdf'), null);
+    const audio = await store.ingestBuffer(mp3);
+    const part = await store.resolveContentPart(audio.asset);
+    assert.ok(part?.type === 'input_audio' && part.input_audio.format === 'mp3');
+    assert.match((await store.restoreArchiveAsset(audio.asset, pdf)).asset.id, /^doc_/);
+    const file = path.join(temp, 'large.bin');
+    const large = Buffer.alloc(MAX_PDF_BYTES + 1);
+    for (const header of [pcmWav(), mp3, pdf]) {
+      header.copy(large);
+      await assert.rejects(store.ingestBuffer(large), /20 MB/);
+    }
+    await fs.writeFile(file, large.subarray(0, 12 * 1024 * 1024));
+    assert.ok(await hasMediaHeader(file));
+    assert.equal((await store.ingestFile(file)).asset.kind, 'file');
+    await fs.writeFile(file, pngHeader(32, 12 * 1024 * 1024));
+    await assert.rejects(store.ingestFile(file), /10 MB/);
+  });
+
   await check('Asset refs hydrate only on the wire in all four protocols', async () => {
     const store = new AssetStore({ homeDir: temp, workspaceRoot: root });
     const png = pngHeader();
@@ -1626,6 +1694,29 @@ stream = true
     assert.equal(estimateMessagesTokens([{ role: 'user', content: [
       { type: 'asset_ref', asset: { id: 'voice', kind: 'audio' } },
     ] }], []) - overhead, 500);
+    const doc = (await store.ingestBuffer(pdf, { label: 'spec.pdf' })).asset;
+    const wav = (await store.ingestBuffer(pcmWav())).asset;
+    assert.match(doc.id, /^doc_[a-f0-9]{12}$/);
+    assert.match(wav.id, /^aud_[a-f0-9]{12}$/);
+    const file = { filename: 'spec.pdf', file_data: 'data:application/pdf;base64,' + pdf.toString('base64') };
+    const voice = { type: 'input_audio', input_audio: { format: 'wav', data: pcmWav().toString('base64') } };
+    const native = {
+      'openai-chat': [{ type: 'file', file }, voice],
+      'openai-responses': [{ type: 'input_file', ...file }, voice],
+      anthropic: [{ type: 'document', title: file.filename,
+        source: { type: 'base64', media_type: 'application/pdf', data: pdf.toString('base64') } }],
+      gemini: [{ inlineData: { mimeType: 'application/pdf', data: pdf.toString('base64') } },
+        { inlineData: { mimeType: 'audio/wav', data: voice.input_audio.data } }],
+    };
+    for (const [byteLength, expectedCost] of [[160_000, 2000], [MAX_PDF_BYTES, 50_000]] as const) {
+      const ref = store.toAssetRefPart({ ...doc, byteLength });
+      assert.equal(estimateMessagesTokens([{ role: 'user', content: [ref] }], []) - overhead, expectedCost);
+    }
+    for (const [ref, cost] of [[doc, 1500], [wav, 500]] as const) {
+      for (const part of [store.toAssetRefPart(ref), (await store.resolveContentPart(ref))!]) {
+        assert.equal(estimateMessagesTokens([{ role: 'user', content: [part] }], []) - overhead, cost);
+      }
+    }
     const original = globalThis.fetch;
     try {
       for (const protocol of Object.keys(expected) as Array<keyof typeof expected>) {
@@ -1645,9 +1736,50 @@ stream = true
         await provider.inferStep({ packet: { parentId: null } as LLMInferInput['packet'], messages, step: 1, maxSteps: 1, tools: [] });
         assert.deepEqual(sent, [expected[protocol]], protocol);
         assert.ok(!JSON.stringify(messages).includes(data));
+        const refs = protocol === 'anthropic' ? [doc] : [doc, wav];
+        const media: LLMInferInput['messages'] = [{ role: 'user', content: refs.map(ref => store.toAssetRefPart(ref)) }];
+        await provider.inferStep({ packet: { parentId: null } as LLMInferInput['packet'], messages: media, step: 1, maxSteps: 1, tools: [] });
+        assert.deepEqual(sent, native[protocol], protocol);
+        assert.ok(!JSON.stringify(media).includes(pdf.toString('base64')));
       }
     } finally {
       globalThis.fetch = original;
+    }
+  });
+
+  await check('Anthropic rejects audio before submission or inference and accepts PDF', async () => {
+    const session = await createAllmindSession({ workspaceRoot: root, homeDir: temp, protocol: 'anthropic', provider: offline });
+    const original = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = async () => { requests++; throw new Error('Unexpected network request'); };
+    try {
+      const error = /Audio attachments are not supported by the anthropic protocol/;
+      const before = session.engine.exportBlackboard().entries;
+      await assert.rejects(session.submit('', { attachments: [{ bytes: mp3 }] }), error);
+      assert.deepEqual(session.getAssetStore().listSessionAssets(), []);
+      const { asset } = await session.stageBuffer(pcmWav(), 'voice.wav');
+      const staged = session.getStagedAssets();
+      await assert.rejects(session.submit('inspect'), error);
+      assert.deepEqual(session.getStagedAssets(), staged);
+      assert.deepEqual(session.getSessionRecord().turns, []);
+      assert.deepEqual(session.engine.exportBlackboard().entries, before);
+      assert.ok(!session.engine.getStatus().rootIntentId);
+      const router = new MutableLLMProvider(session.getActiveConfig(), 'offline');
+      const store = session.getAssetStore();
+      for (const part of [store.toAssetRefPart(asset), (await store.resolveContentPart(asset))!]) {
+        await assert.rejects(router.inferStep({
+          packet: { parentId: null } as LLMInferInput['packet'], step: 1, maxSteps: 1,
+          messages: [{ role: 'user', content: [part] }], tools: [],
+        }), error);
+      }
+      assert.equal(requests, 0);
+      session.clearStagedAssets();
+      await session.submit('', { attachments: [{ bytes: pdf }] });
+      await session.engine.waitForQuiescence(5000);
+      assert.equal(session.getSessionRecord().turns[0]?.text, 'Inspect the attached file(s).');
+    } finally {
+      globalThis.fetch = original;
+      session.dispose();
     }
   });
 
@@ -1677,7 +1809,7 @@ stream = true
       assert.equal(session.getStagedAssets()[0]?.asset.label, 'clip.png');
       await command('/attach rm');
       await command('/attach');
-      assert.match(log, /No staged image/);
+      assert.match(log, /No staged attachment/);
       for (let i = 1; i <= 8; i++) await session.stageImageBuffer(pngHeader(i));
       await session.stageImageBuffer(pngHeader(1));
       await assert.rejects(session.stageImageBuffer(pngHeader(9)), /8 images/);
@@ -1791,6 +1923,85 @@ stream = true
       target.dispose();
     }
   });
+  await check('Media mentions, tool relays, CLI flags and native archive restoration', async () => {
+    const args = parseCliArgs(['exec', 'analyze', '-a', 'spec.pdf', '--attach', 'clip.mp3', '-i', 'ui.png']);
+    assert.deepEqual(args.attachments, ['spec.pdf', 'clip.mp3']);
+    assert.deepEqual(args.images, ['ui.png']);
+    const workspaceRoot = path.join(temp, 'media');
+    const targetRoot = path.join(temp, 'media-import');
+    await fs.mkdir(workspaceRoot);
+    await fs.mkdir(targetRoot);
+    const files = [['spec.pdf', pdf], ['clip.wav', pcmWav()]] as const;
+    for (const [name, data] of files) await fs.writeFile(path.join(workspaceRoot, name), data);
+    await fs.writeFile(path.join(outside, 'secret.pdf'), pdf);
+    const hops: string[][] = [];
+    const provider = scriptedProvider(async input => {
+      hops.push(input.messages.flatMap(m => Array.isArray(m.content)
+        ? m.content.flatMap(p => p.type === 'asset_ref' ? [p.asset.id] : []) : []));
+      const next = files[hops.length - 1];
+      return { content: '', toolCalls: [next ? tool('read_file', { path: next[0] })
+        : tool('surface', { message: 'done', urgency: 'final' })] };
+    });
+    const source = await createAllmindSession({ homeDir: temp, workspaceRoot, provider, mode: 'workspace-write' });
+    const target = await createAllmindSession({ homeDir: temp, workspaceRoot: targetRoot, provider: offline });
+    try {
+      const largePath = path.join(workspaceRoot, 'oversized.bin');
+      for (const [header, limit, expected] of [
+        [pdf, MAX_PDF_BYTES, /20 MB/], [pcmWav(), MAX_PDF_BYTES, /20 MB/], [pngHeader(), MAX_IMAGE_BYTES, /10 MB/],
+      ] as const) {
+        await fs.writeFile(largePath, header);
+        await fs.truncate(largePath, limit + 1);
+        await assert.rejects(async () => source.tools.get('read_file')!.execute({ path: 'oversized.bin' }), expected);
+      }
+      const prompt = 'inspect @spec.pdf @clip.wav @../outside/secret.pdf';
+      const expanded = await source.workspace.expandAtFileMentions(prompt, source.policy);
+      assert.deepEqual(expanded.mediaFiles.map(f => f.relPath), ['spec.pdf', 'clip.wav']);
+      assert.deepEqual(expanded.imageFiles, []);
+      assert.equal(expanded.expandedText, prompt);
+      const cjkExpanded = await source.workspace.expandAtFileMentions('请查看@spec.pdf（两页），再听@clip.wav。', source.policy);
+      assert.deepEqual(cjkExpanded.mediaFiles.map(f => f.relPath), ['spec.pdf', 'clip.wav']);
+      const ids: string[] = [];
+      for (const [name] of files) {
+        const result = await source.tools.get('read_file')!.execute({ path: name });
+        assert.ok(typeof result !== 'string' && result.parts?.[0]?.type === 'asset_ref');
+        assert.match(result.output, ids.length ? /Audio: clip.wav .*1.0s.*assetId=aud_/ : /PDF: spec.pdf .*2 pages.*assetId=doc_/);
+        const assetId = result.parts[0].asset.id;
+        ids.push(assetId);
+        assert.ok(await source.tools.get('view_asset')!.execute({ assetId }));
+      }
+      for (const assetId of ['doc_000000000000', '../outside/secret.pdf']) {
+        await assert.rejects(async () => source.tools.get('view_asset')!.execute({ assetId }), /Unknown session asset/);
+      }
+      await source.submit('read both files');
+      await source.engine.waitForQuiescence(5000);
+      assert.ok(hops[1]?.includes(ids[0]!));
+      assert.ok(hops[2]?.includes(ids[1]!));
+      await source.submit(prompt, { attachments: ['spec.pdf'] });
+      await source.engine.waitForQuiescence(5000);
+      assert.deepEqual(hops.at(-1), ids);
+      const archive = await source.exportSession('media.zip');
+      const bytes = await fs.readFile(archive.zipPath);
+      assert.equal(decodeSessionArchiveZip(bytes).format, 'allmind-session-archive');
+      const entries = readZipBuffer(bytes);
+      assert.deepEqual(entries.get(`assets/${ids[0]}.pdf`), pdf);
+      assert.deepEqual(entries.get(`assets/${ids[1]}.wav`), pcmWav());
+      const output = new PassThrough();
+      await handleSlashCommand('/import ' + archive.zipPath, {
+        session: target, renderer: new TerminalRenderer(output, output), studio: new Studio(), exit() {},
+      });
+      assert.deepEqual(target.getSessionRecord().assets?.map(a => a.kind), ['file', 'audio']);
+      for (const [index, assetId] of ids.entries()) {
+        assert.deepEqual((await target.getAssetStore().readAssetBytes(assetId))?.bytes, files[index]![1]);
+        const result = await target.tools.get('view_asset')!.execute({ assetId });
+        assert.ok(typeof result !== 'string' && result.parts?.[0]?.type === 'asset_ref');
+        assert.equal(result.parts[0].asset.id, assetId);
+      }
+    } finally {
+      source.dispose();
+      target.dispose();
+    }
+  });
+
   console.log(`\n${passed} tests passed.`);
 } finally {
   delete process.env.ALLMIND_HOME;

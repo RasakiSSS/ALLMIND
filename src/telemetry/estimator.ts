@@ -42,7 +42,10 @@ export function estimateMessagesTokens(
       for (const part of message.content) {
         if (part.type === 'image_url' || (part.type === 'asset_ref' && part.asset.kind === 'image')) total += 1_000;
         else if (part.type === 'input_audio' || (part.type === 'asset_ref' && part.asset.kind === 'audio')) total += 500;
-        else total += estimateTextTokens(JSON.stringify(withoutBase64(part)));
+        else if (part.type === 'input_file' || (part.type === 'asset_ref' && part.asset.kind === 'file')) {
+          const byteLength = part.type === 'input_file' ? Buffer.byteLength(part.input_file.data, 'base64') : part.asset.byteLength;
+          total += Math.min(50_000, Math.max(1_500, Math.ceil((byteLength ?? 0) / 80)));
+        } else total += estimateTextTokens(JSON.stringify(withoutBase64(part)));
       }
       total += estimateTextTokens(message.role);
     } else {

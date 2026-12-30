@@ -13,12 +13,12 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   {
     name: '/attach',
     usage: '/attach [path|clear|rm <n>]',
-    description: 'Attach, list, or clear image attachments',
+    description: 'Attach, list, or clear image, PDF, or audio files',
   },
   {
     name: '/paste',
     usage: '/paste',
-    description: 'Attach an image from the clipboard (Alt+V)',
+    description: 'Attach an image or media file from the clipboard (Alt+V)',
   },
   {
     name: '/workspace',
@@ -143,21 +143,21 @@ export function completeSlashCommand(input: string): SlashCommandSpec[] {
 }
 
 export function formatFileMention(file: string): string {
-  return /[\s'(),;\]@]|[.:!?]$/.test(file) ? `@"${file}"` : '@' + file;
+  return /[\s'(),;\]@（）【】《》「」『』，、。！？；：“”‘’]|[.:!?]$/.test(file) ? `@"${file}"` : '@' + file;
 }
 
 export function extractAtMentionToken(input: string, cursorPos = input.length) {
   const left = input.slice(0, cursorPos);
-  const quoted = /(?:^|[\s(\[])@"([^"\n]*)$/.exec(left);
+  const quoted = /(?:^|[^A-Za-z0-9._%+-])@"([^"\n]*)$/.exec(left);
   if (quoted) {
     const query = quoted[1]!;
     const closing = input.indexOf('"', cursorPos);
     return { start: cursorPos - query.length - 2, end: closing < 0 ? cursorPos : closing + 1, query };
   }
-  const match = /(?:^|[\s(\[])@([^\s<>"'(),;\]@]*)$/.exec(left);
+  const match = /(?:^|[^A-Za-z0-9._%+-])@([^\s<>"'(),;\]@（）【】《》「」『』，、。！？；：“”‘’]*)$/.exec(left);
   if (!match) return null;
   const query = match[1]!;
-  const suffix = /^[^\s<>"'(),;\]@]*/.exec(input.slice(cursorPos))![0];
+  const suffix = /^[^\s<>"'(),;\]@（）【】《》「」『』，、。！？；：“”‘’]*/.exec(input.slice(cursorPos))![0];
   return { start: cursorPos - query.length - 1, end: cursorPos + suffix.length, query };
 }
 

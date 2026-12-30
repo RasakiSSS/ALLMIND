@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isImageAssetId, type AssetStore } from './assets.js';
-import { extForImageMime } from '../media/image.js';
+import { matchesAssetKind, type AssetStore } from './assets.js';
+import { extForMediaMime } from '../media/media.js';
 import type { AssetRef, EngineEnergyLedger } from 'flux-mind';
 import type { RecordedFiberNode, SessionRecord } from '../types.js';
 import { createZipArchive, type ZipInputEntry } from '../utils/zip.js';
@@ -14,18 +14,18 @@ interface ArchiveOptions {
   assetBlobs?: readonly ArchiveAssetBlob[];
 }
 
-function collectImages(record: SessionRecord): AssetRef[] {
-  const images = new Map<string, AssetRef>();
+function collectAssets(record: SessionRecord): AssetRef[] {
+  const collected = new Map<string, AssetRef>();
   function collect(items: unknown) {
     if (!Array.isArray(items)) return;
     for (const asset of items) {
-      if (asset?.kind === 'image' && isImageAssetId(asset.id) && !images.has(asset.id)) images.set(asset.id, asset);
+      if (asset && matchesAssetKind(asset.id, asset.kind) && !collected.has(asset.id)) collected.set(asset.id, asset);
     }
   }
   collect(record.assets);
   for (const entry of record.blackboard.entries) collect(entry.assets);
   for (const turn of record.turns) collect(turn.meta?.assets);
-  return [...images.values()];
+  return [...collected.values()];
 }
 
 export interface SessionExportResult {
@@ -303,7 +303,7 @@ export function buildSessionZipEntries(
   });
 
   const assets = (extra?.assetBlobs ?? []).map(({ asset, ext, bytes }) => {
-    if (!isImageAssetId(asset.id) || extForImageMime(asset.mimeType) !== ext) throw new Error('Invalid archive image reference');
+    if (!matchesAssetKind(asset.id, asset.kind) || extForMediaMime(asset.mimeType) !== ext) throw new Error('Invalid archive asset reference');
     const file = `assets/${asset.id}.${ext}`;
     nodeEntries.push({ path: file, data: bytes, mtime });
     return { ...asset, file };
@@ -370,7 +370,7 @@ export async function exportSessionZip(
 
   const blobs = new Map(options?.assetBlobs?.map(blob => [blob.asset.id, blob]));
   if (options?.assetStore) {
-    for (const asset of collectImages(record)) {
+    for (const asset of collectAssets(record)) {
       if (blobs.has(asset.id)) continue;
       const found = await options.assetStore.readAssetBytes(asset.id);
       if (found) blobs.set(asset.id, { asset: found.info.asset, ext: found.info.ext, bytes: found.bytes });

@@ -1,6 +1,6 @@
-import { inspectImageBuffer, MAX_IMAGE_BYTES } from '../media/image.js';
+import { inspectMediaBuffer, maxBytesForMediaKind } from '../media/media.js';
 import { createZipArchive } from '../utils/zip.js';
-import { imageAssetId, isImageAssetId } from './assets.js';
+import { matchesAssetKind, mediaAssetId } from './assets.js';
 import type { ArchiveAssetBlob } from './export.js';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -576,7 +576,7 @@ function decodeFluxMindRecord(
   };
 }
 
-function decodeImages(files: Map<string, Buffer>): ArchiveAssetBlob[] {
+function decodeAssets(files: Map<string, Buffer>): ArchiveAssetBlob[] {
   const manifest = parseJsonObject(files.get('manifest.json')?.toString('utf8') ?? '{}', 'manifest.json');
   const byFile = new Map<string, JsonRow>();
   if (Array.isArray(manifest.assets)) {
@@ -587,14 +587,14 @@ function decodeImages(files: Map<string, Buffer>): ArchiveAssetBlob[] {
   const blobs = new Map<string, ArchiveAssetBlob>();
   for (const [file, bytes] of files) {
     if (!file.startsWith('assets/') && !byFile.has(file)) continue;
-    const inspected = inspectImageBuffer(bytes);
-    if (!inspected || bytes.length > MAX_IMAGE_BYTES) throw new Error(`Invalid or oversized archive image: ${file}`);
+    const inspected = inspectMediaBuffer(bytes);
+    if (!inspected || bytes.length > maxBytesForMediaKind(inspected.kind)) throw new Error(`Invalid or oversized archive image, PDF or audio: ${file}`);
     const row = byFile.get(file);
     const rawId = str(row?.id) ?? path.parse(file).name;
-    const id = isImageAssetId(rawId) ? rawId : imageAssetId(bytes);
-    if (blobs.has(id)) throw new Error(`Duplicate archive image: ${id}`);
+    const id = matchesAssetKind(rawId, inspected.kind) ? rawId : mediaAssetId(inspected.kind, bytes);
+    if (blobs.has(id)) throw new Error(`Duplicate archive asset: ${id}`);
     blobs.set(id, {
-      asset: { id, kind: 'image', mimeType: inspected.mimeType, label: str(row?.label), byteLength: bytes.length },
+      asset: { id, kind: inspected.kind, mimeType: inspected.mimeType, label: str(row?.label), byteLength: bytes.length },
       ext: inspected.ext, bytes,
     });
   }
@@ -606,9 +606,9 @@ export function decodeSessionZipBuffer(
   options: ImportArchiveOptions = {},
 ): ImportedSessionArchive {
   // Flux limits the entire ZIP to 32 MiB. Keep that bound on engine data
-  // while allowing multiple turns of separately validated image attachments.
+  // while allowing multiple turns of separately validated attachments.
   const files = readZipBuffer(zipBuffer, { maxTotalBytes: 32 * 1024 * 1024 + zipBuffer.byteLength });
-  const assetBlobs = decodeImages(files);
+  const assetBlobs = decodeAssets(files);
   const engineArchive = decodeSessionArchiveZip(assetBlobs.length
     ? createZipArchive([...files].filter(([file]) => !file.startsWith('assets/')).map(([path, data]) => ({ path, data })))
     : zipBuffer);

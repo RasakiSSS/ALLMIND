@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { readClipboardImage } from './media/clipboard.js';
-import { MAX_IMAGES_PER_TURN, MAX_TURN_IMAGE_BYTES } from './media/image.js';
+import { attachmentPrompt, MAX_ATTACHMENTS_PER_TURN, MAX_TURN_MEDIA_BYTES } from './media/media.js';
 import { AssetStore, type StoredAssetInfo } from './session/assets.js';
 import { createLLMProvider, DEPTH_BUDGETS, FluxEngine } from 'flux-mind';
-import type { LLMInferInput, LLMProvider, ReasoningEffort, SessionArchiveData, ThoughtPacket } from 'flux-mind';
+import type { AssetRef, LLMProtocol, LLMInferInput, LLMProvider, ReasoningEffort, SessionArchiveData, ThoughtPacket } from 'flux-mind';
 import { ConfigStore } from './config/store.js';
 import { ModelCatalogCache } from './config/models.js';
 import type { FetchedModelInfo } from './config/models.js';
@@ -35,6 +35,12 @@ import type {
 } from './types.js';
 import { defaultContextWindowForModel, parseDepthSetting, parseEffortSetting } from './types.js';
 import { WorkspaceContext } from './workspace/context.js';
+
+const audioUnsupported = 'Audio attachments are not supported by the anthropic protocol. Switch to openai-chat, openai-responses, or gemini to send audio.';
+
+export function assertProtocolSupportsAssets(protocol: LLMProtocol, assets: readonly AssetRef[]): void {
+  if (protocol === 'anthropic' && assets.some(asset => asset.kind === 'audio')) throw new Error(audioUnsupported);
+}
 
 export class MutableLLMProvider implements LLMProvider {
   private assetStore?: AssetStore;
@@ -118,6 +124,11 @@ export class MutableLLMProvider implements LLMProvider {
   }
 
   private async inferWithTarget(input: LLMInferInput, useProbe: boolean, signal?: AbortSignal) {
+    if (!this.customProvider && this.config.protocol === 'anthropic' &&
+        input.messages.some(message => Array.isArray(message.content) && message.content.some(part =>
+          part.type === 'input_audio' || (part.type === 'asset_ref' && part.asset.kind === 'audio')))) {
+      throw new Error(audioUnsupported);
+    }
     const probeModel = useProbe ? this.config.probeModel : undefined;
     const selectedModel = probeModel ?? this.config.model;
     let delegate: LLMProvider;
@@ -394,31 +405,31 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     }
   }
 
-  function addImage(queue: StoredAssetInfo[], info: StoredAssetInfo): StoredAssetInfo {
+  function addAttachment(queue: StoredAssetInfo[], info: StoredAssetInfo): StoredAssetInfo {
     const existing = queue.find(item => item.asset.id === info.asset.id);
     if (existing) return existing;
-    if (queue.length >= MAX_IMAGES_PER_TURN) throw new Error(`At most ${MAX_IMAGES_PER_TURN} images per turn.`);
+    if (queue.length >= MAX_ATTACHMENTS_PER_TURN) throw new Error(`At most ${MAX_ATTACHMENTS_PER_TURN} images or other attachments per turn.`);
     const total = queue.reduce((sum, item) => sum + (item.asset.byteLength ?? 0), info.asset.byteLength ?? 0);
-    if (total > MAX_TURN_IMAGE_BYTES) throw new Error('Images exceed the 24 MB per-turn limit.');
+    if (total > MAX_TURN_MEDIA_BYTES) throw new Error('Attachments exceed the 24 MB per-turn limit.');
     queue.push(info);
     return info;
   }
 
-  async function stage(image: string | { bytes: Buffer; label?: string }): Promise<StoredAssetInfo> {
+  async function stage(attachment: string | { bytes: Buffer; label?: string }): Promise<StoredAssetInfo> {
     const session = current;
     const pending = new AssetStore(assetOptions);
-    const info = typeof image === 'string' ? await pending.ingestFile(image) : await pending.ingestBuffer(image.bytes, image);
+    const info = typeof attachment === 'string' ? await pending.ingestFile(attachment) : await pending.ingestBuffer(attachment.bytes, attachment);
     if (session !== current || session.engine.isDisposed()) throw new Error('Session is no longer active');
-    const added = addImage(stagedAssets, info);
+    const added = addAttachment(stagedAssets, info);
     session.assetStore.adopt(pending);
     return structuredClone(added);
   }
 
-  function stageImageFile(filePath: string, baseDir = root) {
+  function stageFile(filePath: string, baseDir = root) {
     return stage(path.resolve(baseDir, filePath));
   }
 
-  function stageImageBuffer(bytes: Buffer, label?: string) {
+  function stageBuffer(bytes: Buffer, label?: string) {
     return stage({ bytes, label });
   }
 
@@ -427,18 +438,20 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     const result = await (options.readClipboard ?? readClipboardImage)();
     if (result.kind === 'empty') return { staged: [], reason: result.reason };
     if (session !== current) throw new Error('Session changed during clipboard read.');
-    if (result.kind === 'image') return { staged: [await stageImageBuffer(result.bytes, result.label)] };
+    if (result.kind === 'image') return { staged: [await stageBuffer(result.bytes, result.label)] };
     const staged = new Map<string, StoredAssetInfo>();
     for (const file of result.paths) {
-      const info = await stageImageFile(file);
+      const info = await stageFile(file);
       staged.set(info.asset.id, info);
     }
     return { staged: [...staged.values()] };
   }
 
   return {
-    stageImageFile,
-    stageImageBuffer,
+    stageFile,
+    stageBuffer,
+    stageImageFile: stageFile,
+    stageImageBuffer: stageBuffer,
     stageClipboardImage,
     getAssetStore: () => current.assetStore,
     getStagedAssets: () => structuredClone(stagedAssets),
@@ -460,21 +473,22 @@ export async function createAllmindSession(options: AllmindSessionOptions = {}) 
     },
     async submit(text: string, submitOptions?: SubmitOptions) {
       const session = current;
-      const { expandedText, referencedFiles, imageFiles } = await workspace.expandAtFileMentions(text, policy);
+      const { expandedText, referencedFiles, mediaFiles } = await workspace.expandAtFileMentions(text, policy);
       // Keep unaccepted attachments out of session membership if validation fails.
       const pending = new AssetStore(assetOptions);
       const queue: StoredAssetInfo[] = [];
-      for (const image of submitOptions?.images ?? []) {
-        addImage(queue, typeof image === 'string' ? await pending.ingestFile(path.resolve(root, image))
-          : await pending.ingestBuffer(image.bytes, image));
+      for (const attachment of [...(submitOptions?.images ?? []), ...(submitOptions?.attachments ?? [])]) {
+        addAttachment(queue, typeof attachment === 'string' ? await pending.ingestFile(path.resolve(root, attachment))
+          : await pending.ingestBuffer(attachment.bytes, attachment));
       }
-      for (const file of imageFiles) addImage(queue, await pending.ingestFile(file.absPath, file.relPath));
+      for (const file of mediaFiles) addAttachment(queue, await pending.ingestFile(file.absPath, file.relPath));
       const combined = stagedAssets.slice();
-      for (const info of queue) addImage(combined, info);
+      for (const info of queue) addAttachment(combined, info);
       const assets = combined.map(info => info.asset);
+      assertProtocolSupportsAssets(active.protocol, assets);
       const parts = assets.map(asset => session.assetStore.toAssetRefPart(asset));
       const media = parts.length ? { parts } : {};
-      if (!text.trim() && assets.length) text = 'Inspect the attached image(s).';
+      if (!text.trim() && assets.length) text = attachmentPrompt(assets);
       const prompt = expandedText.trim() ? expandedText : text;
       const { engine, record } = session;
       if (session !== current || engine.isDisposed()) throw new Error('Session is no longer active');

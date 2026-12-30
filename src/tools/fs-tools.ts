@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import { formatByteSize, hasImageHeader, inspectImageBuffer, isLikelyImagePath, MAX_IMAGE_BYTES } from '../media/image.js';
+import { formatByteSize, isLikelyImagePath, MAX_IMAGE_BYTES } from '../media/image.js';
+import { inspectMediaBuffer, isLikelyMediaPath, mediaHeaderKind, maxBytesForMediaKind } from '../media/media.js';
 import type { StoredAssetInfo } from '../session/assets.js';
 import { randomUUID } from 'node:crypto';
 import type { FileEditDiffRecord } from '../types.js';
@@ -125,11 +126,13 @@ export function registerFsTools(
   });
 
   const { assetStore } = options;
-  function imageResult(info: StoredAssetInfo, size: number, prefix: string) {
+  function mediaResult(info: StoredAssetInfo, size: number, prefix: string) {
     const { asset, width, height } = info;
     const dims = width && height ? `, ${width}x${height}` : '';
+    const pages = info.pages ? `, ${info.pages} page${info.pages === 1 ? '' : 's'}` : '';
+    const duration = info.durationSec !== undefined ? `, ${info.durationSec.toFixed(1)}s` : '';
     return {
-      output: `${prefix}: ${asset.label ?? asset.id} (${asset.mimeType}${dims}, ${formatByteSize(size)}, assetId=${asset.id})`,
+      output: `${prefix}: ${asset.label ?? asset.id} (${asset.mimeType}${dims}${pages}${duration}, ${formatByteSize(size)}, assetId=${asset.id})`,
       parts: [assetStore!.toAssetRefPart(asset)],
       assets: [asset],
     };
@@ -137,20 +140,20 @@ export function registerFsTools(
 
   registry.register({
     name: 'view_asset',
-    description: 'Re-open an image asset previously attached in this session by its assetId from the blackboard.',
+    description: 'Re-open an image, PDF, or audio asset previously attached in this session by its assetId from the blackboard.',
     effect: 'read',
     parametersSchema: schema({ assetId: { type: 'string' } }, ['assetId']),
     execute: async args => {
       const assetId = stringArg(args.assetId);
       const found = await assetStore?.readAssetBytes(assetId);
       if (!found) throw new Error(`Unknown session asset: ${assetId}`);
-      return imageResult(found.info, found.bytes.length, 'Asset');
+      return mediaResult(found.info, found.bytes.length, 'Asset');
     },
   });
 
   registry.register({
     name: 'read_file',
-    description: 'Inspect an image or read numbered lines from a text file.',
+    description: 'Inspect an image, PDF or audio file, or read numbered lines from a text file.',
     effect: 'read',
     ...readCacheVersion,
     parametersSchema: schema({ path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } }, ['path']),
@@ -158,14 +161,19 @@ export function registerFsTools(
       const target = await policy.resolvePath(stringArg(args.path), 'read');
       const stat = await fs.stat(target.absPath);
       if (stat.isDirectory()) throw new Error(`Cannot read directory: ${target.relPath}`);
-      if (assetStore && stat.size > MAX_IMAGE_BYTES &&
-          (isLikelyImagePath(target.absPath) || await hasImageHeader(target.absPath))) {
-        throw new Error(`Image exceeds the 10 MB limit: ${target.relPath}`);
+      if (assetStore && stat.size > MAX_IMAGE_BYTES) {
+        const kind = await mediaHeaderKind(target.absPath) ??
+          (isLikelyImagePath(target.absPath) ? 'image' : isLikelyMediaPath(target.absPath) ? 'file' : null);
+        if (kind && stat.size > maxBytesForMediaKind(kind)) {
+          const limit = kind === 'image' ? 'Image exceeds the 10 MB' : 'PDF or audio exceeds the 20 MB';
+          throw new Error(`${limit} limit: ${target.relPath}`);
+        }
       }
       const data = await fs.readFile(target.absPath);
-      if (assetStore && inspectImageBuffer(data)) {
+      if (assetStore && inspectMediaBuffer(data)) {
         const stored = await assetStore.ingestBuffer(data, { label: target.relPath });
-        return imageResult(stored, data.length, 'Image');
+        const prefix = { image: 'Image', file: 'PDF', audio: 'Audio' }[stored.asset.kind];
+        return mediaResult(stored, data.length, prefix);
       }
       if (data.subarray(0, 4096).includes(0) || !isUtf8(data)) throw new Error(`Binary file cannot be read: ${target.relPath}`);
       const lines = data.toString('utf8').split(/\r?\n/);

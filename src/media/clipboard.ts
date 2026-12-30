@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { inspectImageBuffer, isLikelyImagePath, MAX_IMAGE_BYTES } from './image.js';
+import { inspectImageBuffer, MAX_IMAGE_BYTES } from './image.js';
+import { isLikelyMediaPath } from './media.js';
 
 export type ClipboardReadResult =
   | { kind: 'image'; bytes: Buffer; label: string }
@@ -52,7 +53,7 @@ export async function readClipboardImage(): Promise<ClipboardReadResult> {
           const paths: string[] = [];
           for (const line of output.split(/\r?\n/)) {
             const file = line.slice(5);
-            if (line.startsWith('FILE:') && isLikelyImagePath(file) && (await fs.stat(file).catch(() => null))?.isFile()) {
+            if (line.startsWith('FILE:') && isLikelyMediaPath(file) && (await fs.stat(file).catch(() => null))?.isFile()) {
               paths.push(file);
             }
           }
@@ -66,5 +67,5 @@ export async function readClipboardImage(): Promise<ClipboardReadResult> {
       // The clipboard may be empty, locked, or served by a different display server.
     }
   }
-  return { kind: 'empty', reason: 'Clipboard does not contain an image or image file.' };
+  return { kind: 'empty', reason: 'Clipboard does not contain an image or media file.' };
 }

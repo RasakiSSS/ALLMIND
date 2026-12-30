@@ -1,4 +1,5 @@
 export * from './media/image.js';
+export * from './media/media.js';
 export * from './media/clipboard.js';
 export * from './session/assets.js';
 export { WorkspacePolicy } from './security/policy.js';
@@ -6,7 +7,7 @@ export { createCodingTools } from './tools/index.js';
 export { registerFsTools } from './tools/fs-tools.js';
 export { registerShellTool } from './tools/shell-tool.js';
 export { buildAllmindInstructions } from './prompts.js';
-export { createAllmindSession, MutableLLMProvider } from './agent.js';
+export { assertProtocolSupportsAssets, createAllmindSession, MutableLLMProvider } from './agent.js';
 export type { AllmindSession, ModelListResult } from './agent.js';
 export { parseCliArgs } from './cli.js';
 export * from './types.js';

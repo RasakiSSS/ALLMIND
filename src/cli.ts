@@ -43,10 +43,13 @@ export function parseCliArgs(argv: string[]): CliParsedArgs {
     };
     const next = argv[index + 1];
     switch (flag) {
+      case '-a':
+      case '--attach':
       case '-i':
       case '--image':
         if (result.command !== 'exec' && result.command !== 'repl') throw new Error(`Unexpected argument: ${flag}`);
-        (result.images ??= []).push(take());
+        if (flag === '-a' || flag === '--attach') (result.attachments ??= []).push(take());
+        else (result.images ??= []).push(take());
         break;
       case '-p':
       case '--prompt':
@@ -161,6 +164,7 @@ Options
   --tab <topo|node|board|stats>     Select an offline inspector tab (default: topo)
   --provider <name>                 Select a configured provider
   --protocol <protocol>             openai-chat | openai-responses | anthropic | gemini
+  -a, --attach <path>               Attach an image, PDF, WAV or MP3 (repeatable)
   -i, --image <path>                Attach an image (repeatable)
   --model <model>                   Override the model
   --base-url <url>                  Override the provider endpoint
@@ -328,6 +332,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    for (const file of args.attachments ?? []) await session.stageFile(path.resolve(process.cwd(), file));
     for (const image of args.images ?? []) await session.stageImageFile(path.resolve(process.cwd(), image));
     if (args.enableStudio) {
       const port = await studio.start(session, args.studioPort);

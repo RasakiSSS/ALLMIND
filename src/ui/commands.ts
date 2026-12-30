@@ -132,22 +132,22 @@ export async function handleSlashCommand(text: string, ctx: CommandContext): Pro
           const staged = session.getStagedAssets();
           show(staged.map(({ asset }, i) =>
             `[${i + 1}] ${asset.label ?? asset.id} (${formatByteSize(asset.byteLength ?? 0)}, ${asset.id})`
-          ).join('\n') || 'No staged image attachments.');
+          ).join('\n') || 'No staged attachments.');
         } else if (value === 'clear') {
-          show(`Cleared ${session.clearStagedAssets()} image attachment(s).`);
+          show(`Cleared ${session.clearStagedAssets()} attachment(s).`);
         } else if (args[0] === 'rm') {
           const id = args[1];
           const removed = session.removeStagedAsset(id && /^\d+$/.test(id) ? Number(id) : id);
-          show(removed ? 'Removed ' + attachmentLabel(removed) : 'No matching staged image attachment.');
+          show(removed ? 'Removed ' + attachmentLabel(removed) : 'No matching staged attachment.');
         } else {
           const file = text.trim().slice(command.length).trim().replace(/^(['"])(.*)\1$/, '$2');
-          show('Attached ' + attachmentLabel(await session.stageImageFile(file)));
+          show('Attached ' + attachmentLabel(await session.stageFile(file)));
         }
         break;
       }
       case '/paste': {
         const { staged, reason } = await session.stageClipboardImage();
-        show(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard image.');
+        show(staged.length ? 'Attached ' + staged.map(attachmentLabel).join(', ') : reason ?? 'No clipboard attachment.');
         break;
       }
       case '/help':

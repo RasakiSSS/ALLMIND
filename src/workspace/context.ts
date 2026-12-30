@@ -4,7 +4,8 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { hasImageHeader, isLikelyImagePath, MAX_IMAGES_PER_TURN } from '../media/image.js';
+import { isLikelyImagePath } from '../media/image.js';
+import { mediaHeaderKind, isLikelyMediaPath, MAX_ATTACHMENTS_PER_TURN } from '../media/media.js';
 import { resolveHomeDir } from '../config/store.js';
 import type { WorkspacePolicy } from '../security/policy.js';
 import type { WorkspaceInfo } from '../types.js';
@@ -164,18 +165,20 @@ export class WorkspaceContext {
   async expandAtFileMentions(input: string, policy: WorkspacePolicy) {
     const referencedFiles: string[] = [];
     const imageFiles: Array<{ absPath: string; relPath: string }> = [];
+    const mediaFiles: typeof imageFiles = [];
     const blocks = [input];
-    for (const match of input.matchAll(/(?:^|[\s(\[])@(?:"([^"\n]+)"|([^\s<>"'(),;\]]+))/g)) {
-      if (blocks.length > 5 && imageFiles.length >= MAX_IMAGES_PER_TURN) break;
+    for (const match of input.matchAll(/(?:^|[^A-Za-z0-9._%+-])@(?:"([^"\n]+)"|([^\s<>"'(),;\]（）【】《》「」『』，、。！？；：“”‘’]+))/g)) {
+      if (blocks.length > 5 && mediaFiles.length >= MAX_ATTACHMENTS_PER_TURN) break;
       const token = match[1] ?? match[2]!.replace(/[.:!?]+$/, '');
       const target = await policy.resolvePath(token, 'read').catch(() => null);
       if (!target || referencedFiles.includes(target.relPath)) continue;
       if (!(await fs.stat(target.absPath).catch(() => null))?.isFile()) continue;
-      const image = await hasImageHeader(target.absPath).catch(() => false);
-      const content = image ? null : await readText(target.absPath, 16 * 1024);
+      const kind = await mediaHeaderKind(target.absPath).catch(() => null);
+      const content = kind ? null : await readText(target.absPath, 16 * 1024);
       if (content === null) {
-        if ((image || isLikelyImagePath(target.absPath)) && imageFiles.length < MAX_IMAGES_PER_TURN) {
-          imageFiles.push(target);
+        if ((kind || isLikelyMediaPath(target.absPath)) && mediaFiles.length < MAX_ATTACHMENTS_PER_TURN) {
+          mediaFiles.push(target);
+          if (kind === 'image' || (!kind && isLikelyImagePath(target.absPath))) imageFiles.push(target);
           referencedFiles.push(target.relPath);
         }
         continue;
@@ -185,6 +188,6 @@ export class WorkspaceContext {
       const name = target.relPath.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
       blocks.push(`<referenced_file path="${name}">\n${content}\n</referenced_file>`);
     }
-    return { expandedText: blocks.join('\n\n'), referencedFiles, imageFiles };
+    return { expandedText: blocks.join('\n\n'), referencedFiles, imageFiles, mediaFiles };
   }
 }
